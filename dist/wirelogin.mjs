@@ -2881,6 +2881,21 @@ function wireNameSet(id, name) {
 }
 var TR_BACKOFF_CAP_MS = 5 * 6e4;
 var RETRY_AFTER_CAP_MS = 60 * 6e4;
+var EKAM_SCOPE_REISSUE_MESSAGE = "Your Ekam agent token uses scopes that are no longer allowed. Reissue your token (re-run agent onboarding) to continue.";
+var EKAM_SCOPE_DISALLOWED = "ekam_scope_disallowed";
+var EKAM_SCOPE_HINT_RE = /no longer grants the frozen scope|blueprint does not grant:|no requested scope is within the blueprint|blueprint no longer grants wire-keys:/i;
+function isEkamScopeDisallowed(code, description) {
+  if (code === "invalid_scope") return true;
+  return code === "invalid_grant" && typeof description === "string" && EKAM_SCOPE_HINT_RE.test(description.slice(0, 2e3));
+}
+function ekamScopeError() {
+  const e = new Error(EKAM_SCOPE_REISSUE_MESSAGE);
+  e.code = "EKAM_SCOPE_DISALLOWED";
+  e.reason = EKAM_SCOPE_DISALLOWED;
+  e.signInRequired = true;
+  e.reissueRequired = true;
+  return e;
+}
 var MEDIA_MB = 1024 * 1024;
 var MEDIA_CAPS = { image: 50 * MEDIA_MB, gif: 10 * MEDIA_MB, video: 500 * MEDIA_MB, file: 100 * MEDIA_MB };
 var DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -2987,6 +3002,12 @@ async function wireSign(base, token, template, fetchFn = fetch, { hosted = false
       j = JSON.parse(text);
       detail = j.error_description || j.error || detail;
     } catch {
+    }
+    if (j && typeof j === "object" && isEkamScopeDisallowed(typeof j.error === "string" ? j.error : null, typeof j.error_description === "string" ? j.error_description : "")) {
+      const err2 = ekamScopeError();
+      err2.status = res.status;
+      err2.ekamError = j.error;
+      throw err2;
     }
     if (res.status === 400 && j && typeof j === "object" && j.error === "kind_not_allowed") {
       const err2 = new Error(kindNotAllowedMessage(template.kind, j));
