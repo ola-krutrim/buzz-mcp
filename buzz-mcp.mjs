@@ -8,6 +8,7 @@ import * as nip19 from "nostr-tools/nip19";
 import { resolveSigner, BUZZ_APP_SIGNIN_MESSAGE, BUZZ_APP_SIGNIN_RE, reactionTemplate, addMemberTemplate, removeMemberTemplate, deleteMessageTemplate, blossomAuthTemplate, buildImeta, parseImeta, messageAttachments, classifyAttachment, attachmentDisplayName, attachmentContentLine, checkDescriptorMime, parseMediaShaExt, MEDIA_MB, wireNameGet, wirePersistId, ekamBase, wireRefreshGet, wireRefreshSet, wirePubkeyGet, wirePubkeySet, wireNameSet, wireSign, DEFAULT_EKAM_CLIENT_ID, WIRE_REFRESH_DIR, EKAM_REFUSED_BY_DESIGN, NEVER_SIGN } from "./signer.mjs";
 import { IDENTITY_DIR } from "./loadkey_v2.mjs";
 import { pickAdvertised, clientVersionStatus, SHIM_VERSION as SHIM_VERSION_SRC, shimUserAgent } from "./clientversion.mjs";
+import { classifyRosterRead, rosterLine } from "./roster.mjs";
 import { NAME_INVIS, BIDI_CONTROL, CHANNEL_NAME_FORBIDDEN, CASE_ONLY_IS_AMBIGUOUS, foldName, stripVariationSelectors, matchProfiles, emailError, looksLikeEmail, archivedFromEvents, isPubkeyHex, assertPTags, mentionTokens, resolveMentions, MENTION_MAX_TOKENS, matchChannel, quoteLabel } from "./names.mjs";
 import { verifyEvent } from "nostr-tools/pure";
 // v0.2.31 best-practice guards (each unit-tested in safety.test.mjs).
@@ -1758,7 +1759,7 @@ const TOOLS = [
   { name: "buzz_status_clear", description: "Clear your live user status (NIP-38 kind 30315 with empty content, d=general — a replaceable-event clear). AGENT MODE ONLY — wire mode can't sign kind 30315 yet, so it refuses there.", inputSchema: { type: "object", properties: {} } },
   { name: "buzz_unread", description: "Read-only activity digest: across your channels and DMs, count recent messages from others (last `hours`, default 24) and how many @mention you. A heuristic (NOT real read-state) — it performs no writes.", inputSchema: { type: "object", properties: { hours: { type: "number", description: "look-back window in hours (default 24)" } } } },
   { name: "buzz_login", description: "Sign in as YOURSELF for \"post as me\" (Ekam wire-sign OAuth) WITHOUT a terminal — for GUI/desktop (Claude Desktop/MCPB) clients that can't run the buzz-mcp-login CLI. NON-BLOCKING: the first call returns a URL to approve in your browser (it also tries to open it) and returns immediately; after you approve, call buzz_login again — or buzz_whoami — to confirm. Idempotent: if you're already connected it says so. Optional `client_id` (else env BUZZ_EKAM_CLIENT_ID).", inputSchema: { type: "object", properties: { client_id: { type: "string", description: "Ekam OAuth client id (from DCR); falls back to env BUZZ_EKAM_CLIENT_ID" } } } },
-  { name: "buzz_doctor", description: "Diagnose why Buzz reads/posts are failing, WITHOUT using the shim's normal (possibly-wedged) transport — it probes the relay over a brand-new node:https socket. Read-only; no writes. Returns a structured diagnosis: (1) relay answers but your normal client is stuck → WEDGED CLIENT POOL → restart your MCP client; (2) the relay does not answer → RELAY UNREACHABLE → wait / check status; (3) an authed probe is rejected → LAPSED GRANT → re-run buzz_login; (4) reads/auth are healthy but your recent posts have been failing → POSTS FAILING (READS OK) → retry / report in #buzz-help. The probes themselves are read-only; the posts-failing verdict comes from the outcomes of the real writes you've made this session (buzz_doctor never test-posts), so it reports honestly that write-health is unverified when you haven't posted yet. Also reports your identity, pin status, relay dial URL, and a write-health line. Connector-side probe only — not the authoritative relay health signal. Optional `timeout_s` (default 5).", inputSchema: { type: "object", properties: { timeout_s: { type: "number", description: "per-probe timeout in seconds (default 5, max 30)" } } } },
+  { name: "buzz_doctor", description: "Diagnose why Buzz reads/posts are failing, WITHOUT using the shim's normal (possibly-wedged) transport — it probes the relay over a brand-new node:https socket. Read-only; no writes. Returns a structured diagnosis: (1) relay answers but your normal client is stuck → WEDGED CLIENT POOL → restart your MCP client; (2) the relay does not answer → RELAY UNREACHABLE → wait / check status; (3) an authed probe is rejected → LAPSED GRANT → re-run buzz_login; (4) reads/auth are healthy but your recent posts have been failing → POSTS FAILING (READS OK) → retry / report in #buzz-help; (5) reads/auth work but the relay returns no channel memberships → ROSTER EMPTY (never healthy), or the membership read itself failed (5xx / relay error) → ROSTER READ FAILED, not an empty roster; a 5xx on the authed probe → RELAY READS FAILING. The probes themselves are read-only; the posts-failing verdict comes from the outcomes of the real writes you've made this session (buzz_doctor never test-posts), so it reports honestly that write-health is unverified when you haven't posted yet. Also reports your identity, pin status, relay dial URL, and a write-health line. Connector-side probe only — not the authoritative relay health signal. Optional `timeout_s` (default 5).", inputSchema: { type: "object", properties: { timeout_s: { type: "number", description: "per-probe timeout in seconds (default 5, max 30)" } } } },
   // ---- v0.2.31 Slack-parity tools ----
   { name: "buzz_edit_message", description: "Edit one of YOUR OWN messages (kind 40003, h + e tags; new text ≤ 64 KB). Clients show the edited text marked (edited). In wire / post-as-me mode it works once Ekam signs kind 40003 (pending Ekam change); until then Ekam's refusal is shown.", inputSchema: { type: "object", properties: { channel: CH, event: EV, text: { type: "string", description: "the replacement text" }, message: { type: "string", description: "alias for `text`" } }, required: ["channel", "event"] } },
   { name: "buzz_thread_read", description: "Read a whole thread: the root message plus every reply (NIP-10). `event` may be the root or any reply in it.", inputSchema: { type: "object", properties: { channel: CH, event: EV, limit: { type: "number", description: "max replies (default 50, max 200)" } }, required: ["channel", "event"] } },
@@ -2792,7 +2793,7 @@ async function callTool(req) {
       // Probe over a FRESH socket (rawGet/rawPost, keepAlive:false) — deliberately NOT the shim's
       // normal undici client, which is exactly what may be wedged. Every step below is best-effort
       // and wrapped so buzz_doctor ALWAYS returns a structured diagnosis rather than throwing.
-      let classification, recovery, healthLine, authLine;
+      let classification, recovery, healthLine, authLine, roster = null;
 
       // (1) unauthenticated /health — does the relay answer AT ALL over a brand-new socket?
       let health = null, healthErr = null;
@@ -2824,6 +2825,9 @@ async function callTool(req) {
           const ptext = await probe.text();
           if (probe.status === 401 || probe.status === 403 || /nip-?98|unauthor|sign-?in|invalid.?token|revoked|expired/i.test(ptext)) {
             authState = "rejected"; authLine = `authed probe HTTP ${probe.status} → auth rejected`;
+          } else if (probe.status >= 500) {
+            // v0.2.38 (#1685 contract): a 5xx on /query is a FAILED read, not a grant OK + empty answer.
+            authState = "read-failed"; authLine = `authed probe HTTP ${probe.status} → relay read failed (the relay errored; not an auth verdict)`;
           } else {
             authState = "ok"; authLine = `authed probe HTTP ${probe.status} → grant OK`;
           }
@@ -2838,6 +2842,27 @@ async function callTool(req) {
             authState = "inconclusive"; authLine = `authed probe inconclusive → ${m.slice(0, 140)}`;
           }
         }
+        // v0.2.38 (#1397 follow-up): roster probe — the same member-first read buzz_channels makes (kind 39002,
+        // #p = me), over a fresh socket. Only when reads + auth are OK; classified by roster.mjs, where a failed
+        // lookup (5xx, CLOSED "error:", unparseable / error body) is never mistaken for an empty roster.
+        if (authState === "ok") {
+          let rr;
+          try {
+            const rbody = JSON.stringify([{ kinds: [39002], "#p": [PK], limit: 1000 }]);
+            const rauth = await nip98(`${SIGN_BASE}/query`, "POST", rbody);
+            const rp = await Promise.race([
+              rawPost(`${RELAY}/query`, {
+                "Content-Type": "application/json",
+                "Authorization": rauth,
+                ...(AUTH_TAG ? { "x-auth-tag": JSON.stringify(AUTH_TAG) } : {}),
+                "x-buzz-client": `agent/${SHIM_VERSION}`,
+              }, rbody),
+              new Promise((_, rej) => { const t = setTimeout(() => rej(new Error("roster probe timeout")), timeoutMs); if (t.unref) t.unref(); }),
+            ]);
+            rr = { status: rp.status, text: await rp.text() };
+          } catch (e) { rr = { error: e }; }
+          roster = classifyRosterRead(rr);
+        }
         if (authState === "rejected") {
           classification = "lapsed grant";
           recovery = HOSTED ? "reconnect Ola Buzz (your sign-in lapsed) — or open the Buzz app once and sign in with Ekam, then try again" : "re-run buzz_login (your sign-in lapsed)";
@@ -2846,11 +2871,20 @@ async function callTool(req) {
           // tell; do NOT claim "wedged". Ask for a retry rather than a restart.
           classification = "couldn't tell";
           recovery = "couldn't tell — retry buzz_doctor (the authed probe errored without a clear verdict)";
+        } else if (authState === "read-failed") {
+          classification = "relay reads failing";
+          recovery = "the relay answers but its reads are failing (5xx on /query) — a relay-side problem, not your sign-in; empty channel or DM lists right now are NOT real. Wait and retry; if it persists, report in #buzz-help with this output";
         } else if (TRANSPORT_WEDGED) {
           // health 200 + auth 200 but this process already flagged its undici pool wedged →
           // the local client pool is stuck; only a full client restart clears it.
           classification = "wedged client pool";
           recovery = "restart your MCP client (a reconnect does NOT clear a wedged connection pool)";
+        } else if (roster && roster.state === "failed") {
+          classification = "roster read failed";
+          recovery = `reads and auth work, but your channel-membership read failed (${roster.detail}) — your channel list could not be read; it is NOT known to be empty. Retry buzz_doctor in a minute; if it persists, report in #buzz-help (relay-side, re-login won't fix it)`;
+        } else if (roster && roster.state === "empty") {
+          classification = "ROSTER EMPTY (reads+auth OK)";
+          recovery = "reads and auth work but the relay returns no channel memberships for you, so buzz_channels / buzz_dm_list will come back empty. If you should be in channels, this is NOT healthy: report it in #buzz-help with this output (a relay roster problem, see #1397) — re-login or restart won't fix it";
         } else if (writesSystemicallyFailing()) {
           // v0.2.19 — health 200 + auth 200 + NOT wedged, but this process's recent writes FAILED
           // SYSTEMICALLY (transport / 5xx / persistent stale-timestamp) and the last such failure is
@@ -2942,6 +2976,7 @@ async function callTool(req) {
         `  relay (dial): ${RELAY}`,
         `  health probe: ${healthLine}`,
         `  auth probe: ${authLine}`,
+        `  roster: ${rosterLine(roster, health ? "not probed (reads/auth not confirmed)" : "not probed (relay did not answer)")}`,
         `  transport: ${transportLine}`,
         `  auth tag (config): ${authTagLine}`,
         `  writes: ${writeLine}`,

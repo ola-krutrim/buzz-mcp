@@ -21,6 +21,7 @@
     "parity33.mjs",
     "parity34.mjs",
     "nip44.mjs",
+    "roster.mjs",
     "hosted-auth.mjs",
     "http-server.mjs",
     "samples",

@@ -1,6 +1,7 @@
 // v038.test.mjs — `node v038.test.mjs`
-// v0.2.38: canvas optimistic concurrency, parity with block/buzz-app#4365 / block/buzz#9945 (expected-revision
-// precondition + post-write read-back).
+// v0.2.38: (1) canvas optimistic concurrency, parity with block/buzz-app#4365 / block/buzz#9945 (expected-revision
+// precondition + post-write read-back); (2) buzz_doctor's roster verdict (#1397 follow-up, #1685 contract: a failed
+// membership read is never an empty roster; an empty roster while reads + auth work is never "healthy").
 // Pure units first, then the REAL shim over stdio against in-process mock relays. Fully offline.
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,7 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { getPublicKey, finalizeEvent } from "nostr-tools/pure";
 import { canvasWriteTags, isCanvasConflict, canvasWriteSurvived, classifyCanvasReadBack } from "./parity34.mjs";
+import { classifyRosterRead, rosterLine } from "./roster.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SHIM = join(HERE, "buzz-mcp.mjs");
@@ -45,6 +47,24 @@ console.log("\ncase 1: canvas helpers (pure)");
   ok(classifyCanvasReadBack(b.id, a.id, [a], G) === "unverified" && classifyCanvasReadBack(b.id, null, [], G) === "unverified", "read-back: ours not visible yet, head unchanged → unverified (read lag, not a conflict)");
   const loop1 = { ...sign(SK_O, 40100, [["h", G], ["expected-revision", "cd".repeat(32)]], "L", t + 9) };
   ok(!canvasWriteSurvived(b.id, [loop1], G), "dangling / cyclic chains terminate → not survived");
+}
+
+// ───────────── units: roster ─────────────
+console.log("\ncase 2: roster classifier (pure, #1685 contract)");
+{
+  const mem = (d) => ({ kind: 39002, tags: [["d", d], ["p", PK_ME]] });
+  ok(classifyRosterRead({ status: 200, text: JSON.stringify([mem("a"), mem("b"), mem("a")]) }).count === 2, "200 + memberships → ok, distinct channel count");
+  ok(classifyRosterRead({ status: 200, text: "[]" }).state === "empty", "200 + [] → empty (a real empty roster)");
+  ok(classifyRosterRead({ status: 200, text: JSON.stringify([{ kind: 39000, tags: [["d", "a"]] }]) }).state === "empty", "200 + no 39002 events → empty");
+  const r500 = classifyRosterRead({ status: 500, text: '{"error":"internal server error"}' });
+  ok(r500.state === "failed" && /HTTP 500/.test(r500.detail) && /not an empty roster/.test(r500.detail), "HTTP 500 on /query → FAILED read, not empty");
+  ok(classifyRosterRead({ status: 503, text: "" }).state === "failed" && classifyRosterRead({ status: 404, text: "[]" }).state === "failed", "any non-2xx → failed");
+  ok(classifyRosterRead({ status: 200, text: JSON.stringify([["CLOSED", "sub1", "error: membership lookup failed"]]) }).state === "failed", "CLOSED \"error: …\" framing → failed");
+  ok(classifyRosterRead({ status: 200, text: JSON.stringify(["error: membership lookup failed"]) }).state === "failed", "\"error: …\" string → failed");
+  ok(classifyRosterRead({ status: 200, text: '{"error":"internal server error"}' }).state === "failed", "200 with an error object → failed");
+  ok(classifyRosterRead({ status: 200, text: "<html>" }).state === "failed", "unparseable body → failed");
+  ok(classifyRosterRead({ error: new Error("roster probe timeout") }).state === "failed" && classifyRosterRead({}).state === "failed", "thrown / missing status → failed");
+  ok(/ROSTER EMPTY/.test(rosterLine({ state: "empty" })) && /FAILED/.test(rosterLine(r500)) && /roster OK/.test(rosterLine({ state: "ok", count: 3 })) && rosterLine(null, "skip") === "skip", "roster line renders each state");
 }
 
 // ───────────── integration harness ─────────────
@@ -155,6 +175,43 @@ console.log("\ncase 5: buzz_canvas_write — 409 for a retry of a write that DID
   const res = await session(r.port, [{ name: "buzz_canvas_write", args: { channel: "general", content: "# v2 (ours)", expected_head: c1.id } }]);
   r.close();
   ok(!res[0].isError && has(res[0].text, /wrote the canvas/) && has(res[0].text, /read back/), "reconciled: our write is the head → success, not a false conflict");
+}
+
+// ───────────── integration: buzz_doctor roster ─────────────
+const doctor = (port) => session(port, [{ name: "buzz_doctor", args: { timeout_s: 3 }, ms: 12000 }]);
+const is39002 = (filters) => filters.some((f) => (f.kinds || []).includes(39002) && (f["#p"] || []).length);
+console.log("\ncase 6: buzz_doctor — reads + auth OK, roster empty → ROSTER EMPTY, never healthy");
+{
+  const r = await relay([meta]); // no membership for me
+  const [d] = await doctor(r.port); r.close();
+  ok(has(d.text, /diagnosis: ROSTER EMPTY \(reads\+auth OK\)/) && !has(d.text, /diagnosis: healthy/), "empty roster → ROSTER EMPTY verdict");
+  ok(has(d.text, /roster: 0 channel memberships/) && has(d.text, /#buzz-help/), "roster line + report hint");
+}
+console.log("\ncase 7: buzz_doctor — roster read answers HTTP 500 → ROSTER READ FAILED, not empty, not healthy");
+{
+  const r = await relay(base, { onQuery: (f) => (is39002(f) ? { body: { error: "internal server error" }, code: 500 } : null) });
+  const [d] = await doctor(r.port); r.close();
+  ok(has(d.text, /diagnosis: roster read failed/) && !has(d.text, /ROSTER EMPTY|diagnosis: healthy/), "500 on the membership read → failed read verdict");
+  ok(has(d.text, /HTTP 500/) && has(d.text, /NOT known to be empty|not an empty roster/), "says the list could not be read, not that it is empty");
+}
+console.log("\ncase 8: buzz_doctor — roster read closed with \"error:\" → ROSTER READ FAILED");
+{
+  const r = await relay(base, { onQuery: (f) => (is39002(f) ? { body: [["CLOSED", "r", "error: membership lookup failed"]], code: 200 } : null) });
+  const [d] = await doctor(r.port); r.close();
+  ok(has(d.text, /diagnosis: roster read failed/) && has(d.text, /membership lookup failed/), "CLOSED error framing → failed read verdict");
+}
+console.log("\ncase 9: buzz_doctor — the authed probe itself gets HTTP 500 → RELAY READS FAILING, not 'grant OK'");
+{
+  const r = await relay(base, { onQuery: () => ({ body: { error: "internal server error" }, code: 500 }) });
+  const [d] = await doctor(r.port); r.close();
+  ok(has(d.text, /diagnosis: relay reads failing/) && has(d.text, /relay read failed/) && !has(d.text, /grant OK/), "5xx authed probe → relay reads failing");
+  ok(has(d.text, /roster: not probed/), "roster not probed when reads already fail");
+}
+console.log("\ncase 10: buzz_doctor — roster present → healthy, roster OK");
+{
+  const r = await relay(base);
+  const [d] = await doctor(r.port); r.close();
+  ok(has(d.text, /diagnosis: healthy/) && has(d.text, /roster: 1 channel membership\(s\) visible → roster OK/), "membership visible → healthy + roster OK");
 }
 
 console.log(`\n${fail ? "FAIL" : "ALL PASS"}: ${pass} passed, ${fail} failed`);

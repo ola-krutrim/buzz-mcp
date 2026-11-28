@@ -497,6 +497,9 @@ console.log("\ncase 12: buzz_doctor healthy relay (health 200 + auth 200, no wed
       // GET (health / self-report) → 200; POST /query (authed probe) → 200 with a benign body
       // (no 401/403 and no nip-98/unauthorized text → the probe reads as "grant OK").
       if (rq.method === "GET") { rs.writeHead(200, { "Content-Type": "application/json" }); rs.end(JSON.stringify({ name: "mock", version: "0", software_sha: "healthy" })); return; }
+      // v0.2.38: the doctor's roster probe ({kinds:[39002], #p:[me]}) must see a membership, or the verdict is
+      // ROSTER EMPTY (never healthy) — see v038.test.mjs cases 6-10 for the roster verdicts themselves.
+      if (/39002/.test(body)) { rs.writeHead(200, { "Content-Type": "application/json" }); rs.end(JSON.stringify([{ id: "m1", kind: 39002, created_at: 1, pubkey: "00".repeat(32), tags: [["d", "chanA"]], content: "" }])); return; }
       rs.writeHead(200, { "Content-Type": "application/json" }); rs.end("[]");
     });
   });
