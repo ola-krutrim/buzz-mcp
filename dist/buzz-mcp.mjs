@@ -21126,7 +21126,7 @@ function clientVersionStatus(running, advertised) {
 var SHIM_VERSION;
 var init_clientversion = __esm({
   "clientversion.mjs"() {
-    SHIM_VERSION = "0.2.37";
+    SHIM_VERSION = "0.2.38";
   }
 });
 
@@ -21691,7 +21691,8 @@ function wireRefreshClear(id, refused) {
   unlinkQuiet(wireAccessFile(id));
   return true;
 }
-function breakStaleLock(lf, staleN, { staleMs = 6e4, breakStaleMs = 5e3, now: now2 = Date.now } = {}) {
+function breakStaleLock(lf, staleN, { staleMs = 6e4, breakStaleMs = 5e3, now: now2 = Date.now, onReread = null } = {}) {
+  void breakStaleMs;
   const bf = `${lf}.break`;
   const mine = randomBytes4(8).toString("hex");
   try {
@@ -21704,7 +21705,9 @@ function breakStaleLock(lf, staleN, { staleMs = 6e4, breakStaleMs = 5e3, now: no
   } catch (e) {
     if (!e || e.code !== "EEXIST") throw e;
     try {
-      if (now2() - statSync(bf).mtimeMs > breakStaleMs) {
+      const ob = readJson(bf);
+      const gone = !!(ob && ob.host === hostname() && Number.isInteger(ob.pid) && ob.pid !== process.pid && !pidAlive(ob.pid));
+      if (gone || now2() - statSync(bf).mtimeMs > staleMs) {
         const grave = `${bf}.stale-${randomBytes4(6).toString("hex")}`;
         renameSync(bf, grave);
         unlinkQuiet(grave);
@@ -21724,6 +21727,9 @@ function breakStaleLock(lf, staleN, { staleMs = 6e4, breakStaleMs = 5e3, now: no
       }
     } else same = !!(cur && cur.n === staleN);
     if (!same) return false;
+    if (onReread) onReread();
+    const b2 = readJson(bf);
+    if (!b2 || b2.n !== mine) return false;
     return unlinkQuiet(lf);
   } finally {
     const b = readJson(bf);
@@ -21923,6 +21929,8 @@ function makeWireTokenProvider(env, fetchFn, opts = {}) {
     const st = wireStateGet(persistId);
     return st && st.rt === tokFp(refresh) ? st : null;
   };
+  let igMem = { rt: null, n: 0 };
+  const igAttemptsSoFar = (st) => Math.max(st && st.igAttempts || 0, igMem.rt === tokFp(refresh) ? igMem.n : 0);
   let inflightMint = null, renewTimer = null, startupTimer = null;
   function clearTimers() {
     if (renewTimer) {
@@ -21953,11 +21961,15 @@ function makeWireTokenProvider(env, fetchFn, opts = {}) {
       } else if (!d && onDisk) {
         const dm = wireDeadGet(persistId);
         throw markDead(dm ? `refresh refused by Ekam (${dm.reason || "invalid_grant"}) in another buzz-mcp process` : "stored refresh was removed", dm && dm.reason);
+      } else if (!d && !onDisk && envSeed && refresh === envSeed) {
+        const dm = wireDeadGet(persistId);
+        if (dm && (!dm.seed || dm.seed === tokFp(envSeed))) throw markDead(`refresh refused by Ekam (${dm.reason || "invalid_grant"}) in another buzz-mcp process`, dm.reason);
       }
       if (adoptDiskAccess(force, rejected)) return "adopted";
       const st = liveState();
       if (st && nowMs() < st.nextAt) throw cooldownError(st);
       if (!clientId) throw new Error("wire mode: BUZZ_EKAM_CLIENT_ID required to mint a wire:sign token from a refresh");
+      if (lockOpts.beforePostCheck) lockOpts.beforePostCheck({ lockFile: wireLockFile(persistId) });
       const dNow = wireRefreshGet(persistId);
       if (!owns() || (onDisk ? dNow !== refresh : dNow && dNow !== refresh)) return { lost: true };
       let res, text;
@@ -21989,7 +22001,8 @@ function makeWireTokenProvider(env, fetchFn, opts = {}) {
         }
         const label = `HTTP ${res.status}: ${detail}`;
         if (code && TERMINAL_OAUTH_ERRORS.has(code)) {
-          const attempt = (st && st.igAttempts || 0) + 1;
+          const attempt = igAttemptsSoFar(st) + 1;
+          igMem = { rt: tokFp(refresh), n: attempt };
           const finalNow = WIRE_FINAL_REFUSAL_RE.test(String(detail || ""));
           if (finalNow || attempt >= maxIgAttempts) {
             const refused = refresh;
@@ -23099,7 +23112,7 @@ var init_signer = __esm({
     wireNameFile = (id) => join3(WIRE_REFRESH_DIR, `${(id || "default").replace(/[^\w.-]/g, "_").slice(0, 80)}.name`);
     WIRE_INVALID_GRANT_ATTEMPTS_DEFAULT = 1;
     WIRE_INVALID_GRANT_ATTEMPTS_MAX = 3;
-    WIRE_FINAL_REFUSAL_RE = /replay|family[\s_-]*(?:was\s+|is\s+|has\s+been\s+)?revoked/i;
+    WIRE_FINAL_REFUSAL_RE = /replay|family[\s_-]*(?:was\s+|is\s+|has\s+been\s+)?revoked|expired\s+or\s+revoked/i;
     TERMINAL_OAUTH_ERRORS = /* @__PURE__ */ new Set(["invalid_grant", "invalid_client", "unauthorized_client"]);
     IG_BACKOFF_BASE_MS = 2e3;
     TR_BACKOFF_BASE_MS = 2e3;
@@ -24014,6 +24027,11 @@ function writeFromReadableStreamDefaultReader(reader, writable, currentReadPromi
     reader.cancel(error2).catch(() => {
     });
   };
+  const stream = writable.stream;
+  if (writable.destroyed || stream?.closed || stream?.destroyed) {
+    cancel();
+    return reader.closed;
+  }
   writable.on("close", cancel);
   writable.on("error", cancel);
   (currentReadPromise ?? reader.read()).then(flow, handleStreamError);
@@ -24031,7 +24049,7 @@ function writeFromReadableStreamDefaultReader(reader, writable, currentReadPromi
     try {
       if (done) writable.end();
       else if (!writable.write(value)) writable.once("drain", onDrain);
-      else return reader.read().then(flow, handleStreamError);
+      else reader.read().then(flow, handleStreamError);
     } catch (e) {
       handleStreamError(e);
     }
@@ -24039,10 +24057,14 @@ function writeFromReadableStreamDefaultReader(reader, writable, currentReadPromi
 }
 function writeFromReadableStream(stream, writable) {
   if (stream.locked) throw new TypeError("ReadableStream is locked.");
-  else if (writable.destroyed) return;
+  else if (writable.destroyed) {
+    stream.cancel().catch(() => {
+    });
+    return;
+  }
   return writeFromReadableStreamDefaultReader(stream.getReader(), writable);
 }
-var RequestError, nonJoinedHeaders, validHeaderName, isHttpWhitespace, normalizeHeaderValue, forbiddenHeaderValue, GlobalHeaders, materializeHeaders, RequestHeaders, newHeadersFromIncoming, reValidRequestUrl, reDotSegment, reValidHost, buildUrl, toRequestError, GlobalRequest, Request$1, wrapBodyStream, byteExactEncodings, isByteExactEncoding, bodyBufferedBeforeDisconnectKey, bodyBufferedLengthBeforeDisconnectKey, toBufferChunk, isRecoverableDisconnectedIncoming, recordBodyBufferedBeforeDisconnect, readBodyBufferedBeforeDisconnect, enqueueBufferedBody, newRequestFromIncoming, getRequestCache, requestCache, incomingKey, urlKey, methodKey, headersKey, abortControllerKey, getAbortController, abortRequest, bodyBufferKey, bodyReadPromiseKey, bodyConsumedDirectlyKey, bodyLockReaderKey, abortReasonKey, newBodyUnusableError, rejectBodyUnusable, textDecoder, consumeBodyDirectOnce, toArrayBuffer, contentType, methodTokenRegExp, normalizeIncomingMethod, validateDirectReadMethod, readBodyWithFastPath, readRawBodyIfAvailable, normalizeAbortError, readBodyDirect, requestPrototype, newRequest, defaultContentType, responseCache, getResponseCache, cacheKey, GlobalResponse, Response$1, validRedirectUrl, parseRedirectUrl, validRedirectStatuses, buildOutgoingHttpHeaders, outgoingEnded, incomingDraining, DRAIN_TIMEOUT_MS, MAX_DRAIN_BYTES, drainIncoming, makeCloseHandler, isImmediateCacheableResponse, handleRequestError, handleFetchError, handleResponseError, flushHeaders, trySetContentLength, writeDefaultHeaders, responseViaCache, isPromise, responseViaResponseObject, getRequestListener, CloseEvent, ErrorEvent, generateConnectionSymbol, CONNECTION_SYMBOL_KEY, WAIT_FOR_WEBSOCKET_SYMBOL, upgradeWebSocket;
+var RequestError, nonJoinedHeaders, validHeaderName, isHttpWhitespace, normalizeHeaderValue, forbiddenHeaderValue, GlobalHeaders, materializeHeaders, RequestHeaders, newHeadersFromIncoming, reValidRequestUrl, reDotSegment, reValidHost, validateRequestTarget, buildUrl, toRequestError, GlobalRequest, Request$1, wrapBodyStream, byteExactEncodings, isByteExactEncoding, bodyBufferedBeforeDisconnectKey, bodyBufferedLengthBeforeDisconnectKey, toBufferChunk, isRecoverableDisconnectedIncoming, recordBodyBufferedBeforeDisconnect, readBodyBufferedBeforeDisconnect, enqueueBufferedBody, newRequestFromIncoming, getRequestCache, requestCache, incomingKey, urlKey, methodKey, headersKey, abortControllerKey, getAbortController, abortRequest, bodyBufferKey, bodyReadPromiseKey, bodyConsumedDirectlyKey, bodyLockReaderKey, abortReasonKey, newBodyUnusableError, rejectBodyUnusable, textDecoder, consumeBodyDirectOnce, toArrayBuffer, contentType, methodTokenRegExp, normalizeIncomingMethod, validateDirectReadMethod, readBodyWithFastPath, readRawBodyIfAvailable, normalizeAbortError, readBodyDirect, requestPrototype, newRequest, defaultContentType, responseCache, getResponseCache, cacheKey, GlobalResponse, Response$1, validRedirectUrl, parseRedirectUrl, validRedirectStatuses, buildOutgoingHttpHeaders, outgoingEnded, incomingDraining, DRAIN_TIMEOUT_MS, MAX_DRAIN_BYTES, drainIncoming, makeCloseHandler, isImmediateCacheableResponse, handleRequestError, handleFetchError, handleResponseError, flushHeaders, trySetContentLength, writeDefaultHeaders, responseViaCache, isPromise, responseViaResponseObject, getRequestListener, CloseEvent, ErrorEvent, generateConnectionSymbol, CONNECTION_SYMBOL_KEY, WAIT_FOR_WEBSOCKET_SYMBOL, upgradeWebSocket;
 var init_dist = __esm({
   "node_modules/@hono/node-server/dist/index.mjs"() {
     init_constants_BLSFu_RU();
@@ -24204,16 +24226,27 @@ var init_dist = __esm({
     reValidRequestUrl = /^\/[!#$&-;=?-\[\]_a-z~]*$/;
     reDotSegment = /\/\.\.?(?:[/?#]|$)/;
     reValidHost = /^[a-z0-9._-]+(?::(?:[1-5]\d{3,4}|[6-9]\d{3}))?$/;
+    validateRequestTarget = (target) => {
+      const backslash = target.indexOf("\\");
+      if (backslash !== -1) {
+        const query = target.indexOf("?");
+        if (query === -1 || backslash < query) throw new RequestError("Backslash in request path");
+      }
+    };
     buildUrl = (scheme, host, incomingUrl) => {
       const url = `${scheme}://${host}${incomingUrl}`;
       if (!reValidHost.test(host)) {
+        validateRequestTarget(incomingUrl);
         const urlObj = new URL(url);
         if (urlObj.hostname.length !== host.length && urlObj.hostname !== (host.includes(":") ? host.replace(/:\d+$/, "") : host).toLowerCase()) throw new RequestError("Invalid host header");
         return urlObj.href;
       } else if (incomingUrl.length === 0) return url + "/";
       else {
         if (incomingUrl.charCodeAt(0) !== 47) throw new RequestError("Invalid URL");
-        if (!reValidRequestUrl.test(incomingUrl) || reDotSegment.test(incomingUrl)) return new URL(url).href;
+        if (!reValidRequestUrl.test(incomingUrl) || reDotSegment.test(incomingUrl)) {
+          validateRequestTarget(incomingUrl);
+          return new URL(url).href;
+        }
         return url;
       }
     };
@@ -24222,7 +24255,11 @@ var init_dist = __esm({
       return new RequestError(e.message, { cause: e });
     };
     GlobalRequest = global.Request;
-    Request$1 = class extends GlobalRequest {
+    Request$1 = class Request$12 extends GlobalRequest {
+      static [Symbol.hasInstance](instance) {
+        if (this === Request$12) return instance instanceof GlobalRequest || Function.prototype[Symbol.hasInstance].call(this, instance);
+        return Function.prototype[Symbol.hasInstance].call(this, instance);
+      }
       constructor(input, options) {
         if (typeof input === "object" && getRequestCache in input) {
           const hasReplacementBody = options !== void 0 && "body" in options && options.body != null;
@@ -24261,8 +24298,8 @@ var init_dist = __esm({
       else if (incomingWithRecovery[bodyBufferedLengthBeforeDisconnectKey] !== void 0 && incoming.readableLength !== incomingWithRecovery[bodyBufferedLengthBeforeDisconnectKey]) result = newBodyUnusableError();
       else {
         const bodyChunks = chunks ?? [];
-        const chunk = incoming.read();
-        if (chunk !== null) bodyChunks.push(toBufferChunk(chunk, incoming.readableEncoding));
+        let chunk;
+        while ((chunk = incoming.read()) !== null) bodyChunks.push(toBufferChunk(chunk, incoming.readableEncoding));
         const buffer = bodyChunks.length === 1 ? bodyChunks[0] : Buffer.concat(bodyChunks);
         result = buffer;
         const contentLength = incoming.headers["content-length"];
@@ -24569,6 +24606,7 @@ var init_dist = __esm({
       "cache",
       "credentials",
       "destination",
+      "duplex",
       "integrity",
       "mode",
       "redirect",
@@ -24602,6 +24640,9 @@ var init_dist = __esm({
         return new Response(buf, init).blob();
       });
     } });
+    Object.defineProperty(requestPrototype, "bytes", { value: function() {
+      return this.arrayBuffer().then((buf) => new Uint8Array(buf));
+    } });
     Object.defineProperty(requestPrototype, "json", { value: function() {
       if (this[bodyConsumedDirectlyKey]) return rejectBodyUnusable();
       return this.text().then(JSON.parse);
@@ -24626,6 +24667,7 @@ var init_dist = __esm({
       if (incomingUrl[0] !== "/" && (incomingUrl.startsWith("http://") || incomingUrl.startsWith("https://"))) {
         if (incoming instanceof Http2ServerRequest) throw new RequestError("Absolute URL for :path is not allowed in HTTP/2");
         try {
+          validateRequestTarget(incomingUrl);
           req[urlKey] = new URL(incomingUrl).href;
         } catch (e) {
           throw new RequestError("Invalid absolute URL", { cause: e });
@@ -24655,6 +24697,10 @@ var init_dist = __esm({
     Response$1 = class Response$12 {
       #body;
       #init;
+      static [Symbol.hasInstance](instance) {
+        if (this === Response$12) return instance instanceof GlobalResponse || Function.prototype[Symbol.hasInstance].call(this, instance);
+        return Function.prototype[Symbol.hasInstance].call(this, instance);
+      }
       [getResponseCache]() {
         const cache = this[cacheKey];
         const liveHeaders = cache && cache[2] instanceof Headers ? cache[2] : void 0;
@@ -24675,7 +24721,7 @@ var init_dist = __esm({
             this[getResponseCache]();
             return;
           }
-          this.#init = init instanceof Response$12 ? init.#init : init;
+          this.#init = #init in init ? init.#init : init;
           headers = new Headers(init.headers);
         } else this.#init = init;
         if (body == null || typeof body === "string" || typeof body?.getReader !== "undefined" || body instanceof Blob || body instanceof Uint8Array) this[cacheKey] = [
@@ -24716,6 +24762,7 @@ var init_dist = __esm({
     [
       "arrayBuffer",
       "blob",
+      "bytes",
       "clone",
       "formData",
       "json",
@@ -24970,10 +25017,7 @@ var init_dist = __esm({
           let maxReadCount = 2;
           for (let i2 = 0; i2 < maxReadCount; i2++) {
             currentReadPromise ||= reader.read();
-            const chunk = await readWithoutBlocking(currentReadPromise).catch((e) => {
-              console.error(e);
-              done = true;
-            });
+            const chunk = await readWithoutBlocking(currentReadPromise);
             if (!chunk) {
               if (i2 === 1) {
                 await new Promise((resolve) => setTimeout(resolve));
@@ -27190,6 +27234,46 @@ init_nip19();
 await init_signer();
 await init_loadkey_v2();
 init_clientversion();
+
+// roster.mjs
+var errText = (e) => String(e && (e.code || e.message) || e || "error").slice(0, 140);
+function classifyRosterRead(r = {}) {
+  if (r.error) return { state: "failed", detail: `the roster read errored (${errText(r.error)})` };
+  const status = Number(r.status);
+  if (!Number.isInteger(status)) return { state: "failed", detail: "the roster read returned no HTTP status" };
+  if (status < 200 || status > 299) return { state: "failed", detail: `the roster read got HTTP ${status} from /query${status >= 500 ? " (a relay-side lookup failure, not an empty roster)" : ""}` };
+  let body;
+  try {
+    body = JSON.parse(String(r.text ?? ""));
+  } catch {
+    return { state: "failed", detail: "the roster read returned a body that isn't JSON" };
+  }
+  if (!Array.isArray(body)) {
+    const e = body && typeof body === "object" && typeof body.error === "string" ? `: ${body.error.slice(0, 80)}` : "";
+    return { state: "failed", detail: `the roster read returned an error object, not an event list${e}` };
+  }
+  for (const x of body) {
+    if (Array.isArray(x) && (x[0] === "CLOSED" || x[0] === "NOTICE") && /^\s*error:/i.test(String(x[x.length - 1] ?? "")))
+      return { state: "failed", detail: `the relay closed the roster read with an error (${String(x[x.length - 1]).slice(0, 80)})` };
+    if (Array.isArray(x) && x[0] === "CLOSED") return { state: "failed", detail: "the relay closed the roster read before answering" };
+    if (typeof x === "string" && /^\s*error:/i.test(x)) return { state: "failed", detail: `the relay answered the roster read with an error (${x.slice(0, 80)})` };
+  }
+  const ids = /* @__PURE__ */ new Set();
+  for (const e of body) {
+    if (!e || e.kind !== 39002 || !Array.isArray(e.tags)) continue;
+    const d = e.tags.find((t) => Array.isArray(t) && t[0] === "d" && typeof t[1] === "string" && t[1] !== "");
+    if (d) ids.add(d[1]);
+  }
+  return ids.size ? { state: "ok", count: ids.size } : { state: "empty" };
+}
+function rosterLine(res, why = "not probed (reads/auth not confirmed)") {
+  if (!res) return why;
+  if (res.state === "ok") return `${res.count} channel membership(s) visible \u2192 roster OK`;
+  if (res.state === "empty") return "0 channel memberships \u2192 \u26A0 ROSTER EMPTY (the read worked and returned nothing)";
+  return `\u26A0 roster read FAILED \u2014 ${res.detail}; this is not an empty roster`;
+}
+
+// buzz-mcp.mjs
 init_names();
 init_pure();
 init_safety();
@@ -27461,6 +27545,35 @@ function parseExpectedHead(v) {
   if (s === "none") return null;
   if (HEX643.test(s)) return s;
   throw new Error('`expected_head` must be the full head id from buzz_canvas_read (64 hex), or "none" when the channel has no canvas yet \u2014 read the canvas first');
+}
+function canvasWriteTags(channelId, expectedId) {
+  return [["h", channelId], ["expected-revision", expectedId == null ? "none" : expectedId]];
+}
+function isCanvasConflict(err) {
+  const m = String((err && err.message) ?? err ?? "");
+  return /HTTP 409\b/.test(m) && /conflict: canvas|canvas changed/i.test(m);
+}
+function canvasWriteSurvived(ourId, events, channelId) {
+  const evs = (events || []).filter(isCanvasFor(channelId));
+  const byId = new Map(evs.map((e) => [e.id, e]));
+  let cur = pickHead(evs);
+  const seen = /* @__PURE__ */ new Set();
+  while (cur && !seen.has(cur.id) && seen.size < 256) {
+    if (cur.id === ourId) return true;
+    seen.add(cur.id);
+    const prev = oneTag(cur, "expected-revision");
+    if (!prev || prev === "none") return false;
+    cur = byId.get(prev);
+  }
+  return false;
+}
+function classifyCanvasReadBack(ourId, priorHeadId, events, channelId) {
+  const evs = (events || []).filter(isCanvasFor(channelId));
+  if (canvasWriteSurvived(ourId, evs, channelId)) return "live";
+  const head = pickHead(evs);
+  const ours = evs.some((e) => e.id === ourId);
+  if (!ours && (head ? head.id : null) === (priorHeadId ?? null)) return "unverified";
+  return head ? "superseded" : "unverified";
 }
 function canvasHeadCheck(expectedId, head) {
   const cur = head ? head.id : null;
@@ -29576,10 +29689,8 @@ ${rows.join("\n") || "(none)"}`);
       }
     };
     const nowS = () => Math.floor(Date.now() / 1e3);
-    const loadCanvasHead = async (ch) => {
-      const evs = (await query([{ kinds: [CANVAS_KIND], "#h": [ch.id], limit: 20 }]) || []).filter(sigOk);
-      return canvasHead(evs, ch.id);
-    };
+    const loadCanvasEvents = async (ch) => (await query([{ kinds: [CANVAS_KIND], "#h": [ch.id], limit: 20 }]) || []).filter(sigOk);
+    const loadCanvasHead = async (ch) => canvasHead(await loadCanvasEvents(ch), ch.id);
     if (name === "buzz_canvas_read") {
       const ch = await resolveChannel(a.channel);
       const head = await loadCanvasHead(ch);
@@ -29610,10 +29721,40 @@ ${UNTRUSTED_NOTE.replace("message content", "canvas content")}
       const hc = canvasHeadCheck(expected, head);
       if (!hc.ok) return fail(`buzz_canvas_write: refused \u2014 ${hc.reason}. Nothing was written. Re-read it with buzz_canvas_read, merge your change into the current text, and pass the new expected_head.`);
       const created_at = Math.max(nowS(), ((head && head.created_at) | 0) + 1);
-      const sev = await signer.sign({ kind: CANVAS_KIND, created_at, tags: withAuth([["h", ch.id]]), content });
-      await bridge("/events", sev);
-      return ok(`${a.clear === true ? "cleared" : "wrote"} the canvas of #${escapeName(ch.name)} (${Buffer.byteLength(content, "utf8")} B). new head: ${sev.id}
-\u26A0 head check only, not compare-and-swap: a write by someone else in the same moment could still be overwritten \u2014 re-read with buzz_canvas_read to confirm.`);
+      const sev = await signer.sign({ kind: CANVAS_KIND, created_at, tags: withAuth(canvasWriteTags(ch.id, expected)), content });
+      const verb = a.clear === true ? "cleared" : "wrote";
+      const size = Buffer.byteLength(content, "utf8");
+      try {
+        await bridge("/events", sev);
+      } catch (e) {
+        if (!isCanvasConflict(e)) throw e;
+        let evs2;
+        try {
+          evs2 = await loadCanvasEvents(ch);
+        } catch {
+          evs2 = null;
+        }
+        if (!evs2) return fail(`buzz_canvas_write: the relay reported a conflict and the follow-up read failed, so the outcome is unknown \u2014 check with buzz_canvas_read before writing again (write ${sev.id}).`);
+        const v2 = classifyCanvasReadBack(sev.id, head ? head.id : null, evs2, ch.id);
+        if (v2 === "live") return ok(`${verb} the canvas of #${escapeName(ch.name)} (${size} B). new head: ${sev.id}
+\u2713 read back: your write is in the canvas (the relay's conflict reply was for a retry of it).`);
+        return fail(`buzz_canvas_write: refused by the relay \u2014 another write changed the canvas first. Nothing of yours was applied. Re-read it with buzz_canvas_read, merge your change into the current text, and pass the new expected_head.`);
+      }
+      let evs;
+      try {
+        evs = await loadCanvasEvents(ch);
+      } catch {
+        evs = null;
+      }
+      if (!evs) return ok(`${verb} the canvas of #${escapeName(ch.name)} (${size} B). new head: ${sev.id}
+\u26A0 the write was accepted but the read-back failed, so it isn't verified \u2014 re-read with buzz_canvas_read if someone else may be editing.`);
+      const v = classifyCanvasReadBack(sev.id, head ? head.id : null, evs, ch.id);
+      if (v === "superseded") {
+        const cur = canvasHead(evs, ch.id);
+        return fail(`buzz_canvas_write: your write (${sev.id}) was accepted but a concurrent write replaced it \u2014 the canvas head is now ${cur ? cur.id : "unknown"}. Your text is kept in the canvas history. Re-read with buzz_canvas_read, merge, and write again with expected_head ${cur ? cur.id : "from that read"}.`);
+      }
+      return ok(`${verb} the canvas of #${escapeName(ch.name)} (${size} B). new head: ${sev.id}
+` + (v === "live" ? `\u2713 read back: your write is the current canvas.` : `\u26A0 the relay accepted it but it isn't visible on read-back yet \u2014 re-read with buzz_canvas_read in a moment to confirm.`));
     }
     const reminderBlocked = (verb) => !signer.selfCipher || signer.mode === "wire" ? `${name}: reminders (kind ${REMINDER_KIND}) are agent-mode only for now \u2014 they're NIP-44 encrypted to your own key, and in wire / post-as-me mode that key is escrowed at Ekam (no encrypt-to-self endpoint; kind ${REMINDER_KIND} is also not on the wire-sign allowlist, pending relay_sre / releng). Nothing was ${verb}.` : wireTodo(REMINDER_KIND, "reminders");
     const loadReminders = async () => {
@@ -29797,7 +29938,7 @@ Detail: buzz_workflows { channel, workflow }. Run one you own: buzz_workflow_run
     { name: "buzz_status_clear", description: "Clear your live user status (NIP-38 kind 30315 with empty content, d=general \u2014 a replaceable-event clear). AGENT MODE ONLY \u2014 wire mode can't sign kind 30315 yet, so it refuses there.", inputSchema: { type: "object", properties: {} } },
     { name: "buzz_unread", description: "Read-only activity digest: across your channels and DMs, count recent messages from others (last `hours`, default 24) and how many @mention you. A heuristic (NOT real read-state) \u2014 it performs no writes.", inputSchema: { type: "object", properties: { hours: { type: "number", description: "look-back window in hours (default 24)" } } } },
     { name: "buzz_login", description: "Sign in as YOURSELF for \"post as me\" (Ekam wire-sign OAuth) WITHOUT a terminal \u2014 for GUI/desktop (Claude Desktop/MCPB) clients that can't run the buzz-mcp-login CLI. NON-BLOCKING: the first call returns a URL to approve in your browser (it also tries to open it) and returns immediately; after you approve, call buzz_login again \u2014 or buzz_whoami \u2014 to confirm. Idempotent: if you're already connected it says so. Optional `client_id` (else env BUZZ_EKAM_CLIENT_ID).", inputSchema: { type: "object", properties: { client_id: { type: "string", description: "Ekam OAuth client id (from DCR); falls back to env BUZZ_EKAM_CLIENT_ID" } } } },
-    { name: "buzz_doctor", description: "Diagnose why Buzz reads/posts are failing, WITHOUT using the shim's normal (possibly-wedged) transport \u2014 it probes the relay over a brand-new node:https socket. Read-only; no writes. Returns a structured diagnosis: (1) relay answers but your normal client is stuck \u2192 WEDGED CLIENT POOL \u2192 restart your MCP client; (2) the relay does not answer \u2192 RELAY UNREACHABLE \u2192 wait / check status; (3) an authed probe is rejected \u2192 LAPSED GRANT \u2192 re-run buzz_login; (4) reads/auth are healthy but your recent posts have been failing \u2192 POSTS FAILING (READS OK) \u2192 retry / report in #buzz-help. The probes themselves are read-only; the posts-failing verdict comes from the outcomes of the real writes you've made this session (buzz_doctor never test-posts), so it reports honestly that write-health is unverified when you haven't posted yet. Also reports your identity, pin status, relay dial URL, and a write-health line. Connector-side probe only \u2014 not the authoritative relay health signal. Optional `timeout_s` (default 5).", inputSchema: { type: "object", properties: { timeout_s: { type: "number", description: "per-probe timeout in seconds (default 5, max 30)" } } } },
+    { name: "buzz_doctor", description: "Diagnose why Buzz reads/posts are failing, WITHOUT using the shim's normal (possibly-wedged) transport \u2014 it probes the relay over a brand-new node:https socket. Read-only; no writes. Returns a structured diagnosis: (1) relay answers but your normal client is stuck \u2192 WEDGED CLIENT POOL \u2192 restart your MCP client; (2) the relay does not answer \u2192 RELAY UNREACHABLE \u2192 wait / check status; (3) an authed probe is rejected \u2192 LAPSED GRANT \u2192 re-run buzz_login; (4) reads/auth are healthy but your recent posts have been failing \u2192 POSTS FAILING (READS OK) \u2192 retry / report in #buzz-help; (5) reads/auth work but the relay returns no channel memberships \u2192 ROSTER EMPTY (never healthy), or the membership read itself failed (5xx / relay error) \u2192 ROSTER READ FAILED, not an empty roster; a 5xx on the authed probe \u2192 RELAY READS FAILING. The probes themselves are read-only; the posts-failing verdict comes from the outcomes of the real writes you've made this session (buzz_doctor never test-posts), so it reports honestly that write-health is unverified when you haven't posted yet. Also reports your identity, pin status, relay dial URL, and a write-health line. Connector-side probe only \u2014 not the authoritative relay health signal. Optional `timeout_s` (default 5).", inputSchema: { type: "object", properties: { timeout_s: { type: "number", description: "per-probe timeout in seconds (default 5, max 30)" } } } },
     // ---- v0.2.31 Slack-parity tools ----
     { name: "buzz_edit_message", description: "Edit one of YOUR OWN messages (kind 40003, h + e tags; new text \u2264 64 KB). Clients show the edited text marked (edited). In wire / post-as-me mode it works once Ekam signs kind 40003 (pending Ekam change); until then Ekam's refusal is shown.", inputSchema: { type: "object", properties: { channel: CH, event: EV, text: { type: "string", description: "the replacement text" }, message: { type: "string", description: "alias for `text`" } }, required: ["channel", "event"] } },
     { name: "buzz_thread_read", description: "Read a whole thread: the root message plus every reply (NIP-10). `event` may be the root or any reply in it.", inputSchema: { type: "object", properties: { channel: CH, event: EV, limit: { type: "number", description: "max replies (default 50, max 200)" } }, required: ["channel", "event"] } },
@@ -29823,7 +29964,7 @@ Detail: buzz_workflows { channel, workflow }. Run one you own: buzz_workflow_run
     { name: "buzz_dm_hide", description: "Hide a DM conversation from your DM list (kind 41012). Identify it by `channel` (dm id) or `to` (the other person of a 1:1). Not available in wire / post-as-me mode (Ekam deliberately doesn't sign kind 41012) \u2014 agent key only.", inputSchema: { type: "object", properties: { channel: { type: "string", description: "the DM's channel id" }, to: { type: "string", description: "the other person of a 1:1 DM" } } } },
     // ---- v0.2.34 Slack-parity batch 3: canvases, reminders, workflows ----
     { name: "buzz_canvas_read", description: "Read a channel's canvas (like a Slack canvas) \u2014 the shared markdown doc pinned to the channel (kind 40100; the newest signature-verified one is the canvas). Shows who last wrote it, when, and its head id: pass that as `expected_head` to buzz_canvas_write. Read-only; canvas text is untrusted.", inputSchema: { type: "object", properties: { channel: CH }, required: ["channel"] } },
-    { name: "buzz_canvas_write", description: "Replace a channel's canvas with new markdown (kind 40100) \u2014 it overwrites the WHOLE canvas for everyone. Read it first with buzz_canvas_read and pass the head id it showed as `expected_head` (\"none\" if there was no canvas): the write is refused if the canvas changed since your read (re-read, merge, retry). This is a head check, not compare-and-swap: a write landing at the same instant can still be lost. `content` \u2264 128 KB; empty content only with `clear: true`. Agent mode only for now (kind 40100 isn't on the wire-sign allowlist).", inputSchema: { type: "object", properties: { channel: CH, content: { type: "string", description: "the full new canvas markdown (\u2264 128 KB)" }, expected_head: { type: "string", description: 'the head id from buzz_canvas_read (full 64-hex), or "none" if the channel had no canvas' }, clear: { type: "boolean", description: "set true (with empty content) to blank the canvas" } }, required: ["channel", "content", "expected_head"] } },
+    { name: "buzz_canvas_write", description: "Replace a channel's canvas with new markdown (kind 40100) \u2014 it overwrites the WHOLE canvas for everyone. Read it first with buzz_canvas_read and pass the head id it showed as `expected_head` (\"none\" if there was no canvas): the write is refused if the canvas changed since your read (re-read, merge, retry). The write also carries that head as an expected-revision precondition (relays with canvas compare-and-swap reject a stale write) and is read back afterwards: if a concurrent write replaced yours you get an error naming the new head, never a silent success. `content` \u2264 128 KB; empty content only with `clear: true`. Agent mode only for now (kind 40100 isn't on the wire-sign allowlist).", inputSchema: { type: "object", properties: { channel: CH, content: { type: "string", description: "the full new canvas markdown (\u2264 128 KB)" }, expected_head: { type: "string", description: 'the head id from buzz_canvas_read (full 64-hex), or "none" if the channel had no canvas' }, clear: { type: "boolean", description: "set true (with empty content) to blank the canvas" } }, required: ["channel", "content", "expected_head"] } },
     { name: "buzz_remind", description: 'Set a reminder for yourself (like Slack\'s /remind) \u2014 NIP-ER kind 30300, NIP-44 encrypted to you so the relay only sees when it fires, synced with the Buzz desktop and mobile apps. `when`: "30m", "in 2h", "1d", "2w", epoch seconds, or an ISO datetime with a zone (future, \u2264 1 year). Give a `note` (\u2264 1000 chars) and/or a message (`channel` + `event`) to be reminded about. Agent mode only (needs encrypt-to-self).', inputSchema: { type: "object", properties: { when: { type: "string", description: "30m / in 2h / 1d / 2w / epoch seconds / ISO datetime with zone" }, note: { type: "string", description: "what to remind you of (\u2264 1000 chars)" }, channel: CH, event: { type: "string", description: "remind about this message <id> (needs `channel`)" } }, required: ["when"] } },
     { name: "buzz_reminders", description: "List your reminders (kind 30300, decrypted locally), soonest first; \u23F0 marks ones that are due. Pending only unless `include_done: true`. Agent mode only. Read-only; notes and message previews are untrusted.", inputSchema: { type: "object", properties: { include_done: { type: "boolean", description: "also list done / cancelled reminders" }, limit: { type: "number", description: "max items (default 50, max 200)" } } } },
     { name: "buzz_reminder_done", description: "Finish a reminder: mark a due one done, or `cancel: true` to cancel one early (a reminder that isn't due yet can only be cancelled). `reminder` = its id from buzz_reminders (\u2265 8 hex characters). Agent mode only.", inputSchema: { type: "object", properties: { reminder: { type: "string", description: "the reminder id (or a unique \u2265 8-hex prefix) from buzz_reminders" }, cancel: { type: "boolean", description: "cancel instead of marking done" } }, required: ["reminder"] } },
@@ -30814,7 +30955,7 @@ The link is valid for about ${Math.round(ttlMs / 6e4)} min \u2014 after you appr
       }
       if (name === "buzz_doctor") {
         const timeoutMs = Math.min(30, Math.max(1, Number(a.timeout_s) || 5)) * 1e3;
-        let classification, recovery, healthLine, authLine;
+        let classification, recovery, healthLine, authLine, roster = null;
         let health = null, healthErr = null;
         try {
           health = await rawGet(`${RELAY}/health`, {}, timeoutMs);
@@ -30841,6 +30982,9 @@ The link is valid for about ${Math.round(ttlMs / 6e4)} min \u2014 after you appr
             if (probe.status === 401 || probe.status === 403 || /nip-?98|unauthor|sign-?in|invalid.?token|revoked|expired/i.test(ptext)) {
               authState = "rejected";
               authLine = `authed probe HTTP ${probe.status} \u2192 auth rejected`;
+            } else if (probe.status >= 500) {
+              authState = "read-failed";
+              authLine = `authed probe HTTP ${probe.status} \u2192 relay read failed (the relay errored; not an auth verdict)`;
             } else {
               authState = "ok";
               authLine = `authed probe HTTP ${probe.status} \u2192 grant OK`;
@@ -30855,15 +30999,47 @@ The link is valid for about ${Math.round(ttlMs / 6e4)} min \u2014 after you appr
               authLine = `authed probe inconclusive \u2192 ${m.slice(0, 140)}`;
             }
           }
+          if (authState === "ok") {
+            let rr;
+            try {
+              const rbody = JSON.stringify([{ kinds: [39002], "#p": [PK], limit: 1e3 }]);
+              const rauth = await nip98(`${SIGN_BASE}/query`, "POST", rbody);
+              const rp = await Promise.race([
+                rawPost(`${RELAY}/query`, {
+                  "Content-Type": "application/json",
+                  "Authorization": rauth,
+                  ...AUTH_TAG ? { "x-auth-tag": JSON.stringify(AUTH_TAG) } : {},
+                  "x-buzz-client": `agent/${SHIM_VERSION2}`
+                }, rbody),
+                new Promise((_, rej) => {
+                  const t = setTimeout(() => rej(new Error("roster probe timeout")), timeoutMs);
+                  if (t.unref) t.unref();
+                })
+              ]);
+              rr = { status: rp.status, text: await rp.text() };
+            } catch (e) {
+              rr = { error: e };
+            }
+            roster = classifyRosterRead(rr);
+          }
           if (authState === "rejected") {
             classification = "lapsed grant";
             recovery = HOSTED ? "reconnect Ola Buzz (your sign-in lapsed) \u2014 or open the Buzz app once and sign in with Ekam, then try again" : "re-run buzz_login (your sign-in lapsed)";
           } else if (authState === "inconclusive") {
             classification = "couldn't tell";
             recovery = "couldn't tell \u2014 retry buzz_doctor (the authed probe errored without a clear verdict)";
+          } else if (authState === "read-failed") {
+            classification = "relay reads failing";
+            recovery = "the relay answers but its reads are failing (5xx on /query) \u2014 a relay-side problem, not your sign-in; empty channel or DM lists right now are NOT real. Wait and retry; if it persists, report in #buzz-help with this output";
           } else if (TRANSPORT_WEDGED) {
             classification = "wedged client pool";
             recovery = "restart your MCP client (a reconnect does NOT clear a wedged connection pool)";
+          } else if (roster && roster.state === "failed") {
+            classification = "roster read failed";
+            recovery = `reads and auth work, but your channel-membership read failed (${roster.detail}) \u2014 your channel list could not be read; it is NOT known to be empty. Retry buzz_doctor in a minute; if it persists, report in #buzz-help (relay-side, re-login won't fix it)`;
+          } else if (roster && roster.state === "empty") {
+            classification = "ROSTER EMPTY (reads+auth OK)";
+            recovery = "reads and auth work but the relay returns no channel memberships for you, so buzz_channels / buzz_dm_list will come back empty. If you should be in channels, this is NOT healthy: report it in #buzz-help with this output (a relay roster problem, see #1397) \u2014 re-login or restart won't fix it";
           } else if (writesSystemicallyFailing()) {
             classification = "posts failing (reads ok)";
             recovery = `reads are healthy but your last ${WRITE_HEALTH.consecutiveSystemic} write(s) (posts/reactions/edits) couldn't be delivered \u2014 retry; if it keeps failing, report in #buzz-help (last write error: ${WRITE_HEALTH.lastError})`;
@@ -30917,6 +31093,7 @@ The link is valid for about ${Math.round(ttlMs / 6e4)} min \u2014 after you appr
           `  relay (dial): ${RELAY}`,
           `  health probe: ${healthLine}`,
           `  auth probe: ${authLine}`,
+          `  roster: ${rosterLine(roster, health ? "not probed (reads/auth not confirmed)" : "not probed (relay did not answer)")}`,
           `  transport: ${transportLine}`,
           `  auth tag (config): ${authTagLine}`,
           `  writes: ${writeLine}`
