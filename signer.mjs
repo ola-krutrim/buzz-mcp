@@ -119,7 +119,17 @@ const wireDeadSet = (id, info) => { try { atomicWrite0600(wireDeadFile(id), JSON
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === "EPERM"); } };
 // Break the lock at `lf` only if it is still the stale lock the caller saw (nonce `staleN`, or — for an
 // unreadable/empty lock — still unreadable and older than staleMs). Returns true iff this call removed it.
-export function breakStaleLock(lf, staleN, { staleMs = 60_000, breakStaleMs = 5_000, now = Date.now } = {}) {
+//
+// v0.2.38 (buzz_security #32 follow-up a, "break-of-a-break"): a .break is no longer reclaimed by a short age
+// alone. A breaker that stalls (SIGSTOP, laptop sleep, swap) between its nonce re-read and its unlink could
+// otherwise have its .break reclaimed after 5 s, a second breaker could break the same lock, a third process
+// could take the new lock and POST, and the stalled breaker would then unlink that live lock. Now a .break is
+// reclaimed only when its holder is provably gone (same host, pid dead) or it is older than the LOCK's staleMs
+// (60 s, above the 20 s POST timeout). And a breaker re-checks that its own .break is still its own right
+// before the unlink, so a breaker whose .break was reclaimed while it stalled removes nothing.
+// `breakStaleMs` is kept as an accepted option for callers but no longer shortens the reclaim.
+export function breakStaleLock(lf, staleN, { staleMs = 60_000, breakStaleMs = 5_000, now = Date.now, onReread = null } = {}) {
+  void breakStaleMs;
   const bf = `${lf}.break`;
   const mine = randomBytes(8).toString("hex");
   try {
@@ -127,9 +137,12 @@ export function breakStaleLock(lf, staleN, { staleMs = 60_000, breakStaleMs = 5_
     try { writeSync(fd, JSON.stringify({ pid: process.pid, host: hostname(), t: now(), n: mine })); } finally { closeSync(fd); }
   } catch (e) {
     if (!e || e.code !== "EEXIST") throw e;
-    // another breaker is mid-break; clear its .break only if that one is itself stale (crashed breaker)
+    // another breaker is mid-break; clear its .break only if that breaker is provably gone (same host, pid
+    // dead) or its .break is older than the lock's own staleMs — never by a short age alone (follow-up a)
     try {
-      if (now() - statSync(bf).mtimeMs > breakStaleMs) {
+      const ob = readJson(bf);
+      const gone = !!(ob && ob.host === hostname() && Number.isInteger(ob.pid) && ob.pid !== process.pid && !pidAlive(ob.pid));
+      if (gone || now() - statSync(bf).mtimeMs > staleMs) {
         const grave = `${bf}.stale-${randomBytes(6).toString("hex")}`;
         renameSync(bf, grave); unlinkQuiet(grave);
       }
@@ -143,6 +156,11 @@ export function breakStaleLock(lf, staleN, { staleMs = 60_000, breakStaleMs = 5_
       try { same = !cur && now() - statSync(lf).mtimeMs > staleMs; } catch { same = false; }
     } else same = !!(cur && cur.n === staleN);
     if (!same) return false;
+    if (onReread) onReread(); // tests only: simulate a stall / a racing breaker between the re-read and the unlink
+    // follow-up a: still holding OUR .break? If it was reclaimed while we stalled, someone else may already
+    // have broken this lock and a new holder may own <lock> now — remove nothing.
+    const b2 = readJson(bf);
+    if (!b2 || b2.n !== mine) return false;
     return unlinkQuiet(lf);
   } finally {
     const b = readJson(bf);
@@ -237,7 +255,10 @@ export function wireNameSet(id, name) {
 export const WIRE_INVALID_GRANT_ATTEMPTS_DEFAULT = 1; // v0.2.37 (buzz_security Decision 1): retries resend the same refresh
 export const WIRE_INVALID_GRANT_ATTEMPTS_MAX = 3;     // and can never succeed (Ekam reuse grace is off), so 1 by default, 3 at most
 // error_description that means the refresh family is already gone: final at once, whatever the attempt setting.
-export const WIRE_FINAL_REFUSAL_RE = /replay|family[\s_-]*(?:was\s+|is\s+|has\s+been\s+)?revoked/i;
+// v0.2.38 (buzz_security #32 follow-up e): Ekam's "refresh token is expired or revoked" is final too — resending
+// the same refresh can never succeed, and a false match only fails closed (tombstone + sign-in prompt). A plain
+// "expired" / "invalid" description still follows the attempt setting, as before.
+export const WIRE_FINAL_REFUSAL_RE = /replay|family[\s_-]*(?:was\s+|is\s+|has\s+been\s+)?revoked|expired\s+or\s+revoked/i;
 const TERMINAL_OAUTH_ERRORS = new Set(["invalid_grant", "invalid_client", "unauthorized_client"]);
 const IG_BACKOFF_BASE_MS = 2_000;       // invalid_grant retries: ~2s, ~8s, ~32s (×4), ±25% jitter
 const TR_BACKOFF_BASE_MS = 2_000;       // transient: 2s, then ≥30s, doubling, full-ish jitter
@@ -348,6 +369,11 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
     return e;
   }
   const liveState = () => { const st = wireStateGet(persistId); return st && st.rt === tokFp(refresh) ? st : null; };
+  // v0.2.38 (buzz_security #32 follow-up b): invalid_grant attempts are also counted in memory, bound to the
+  // refresh fingerprint. If the <id>.state write fails, the persisted count stays at 0 and, with attempts set
+  // to 2–3, the loop used to re-POST the same refresh every ~2 s forever. Now the in-memory count still caps it.
+  let igMem = { rt: null, n: 0 };
+  const igAttemptsSoFar = (st) => Math.max((st && st.igAttempts) || 0, igMem.rt === tokFp(refresh) ? igMem.n : 0);
 
   // Single-flight + proactive keep-alive (v0.2.8). `inflightMint` dedupes in-process; the lock below
   // dedupes across processes. `renewTimer` refreshes at ~75% of the access token's life (unref'd).
@@ -375,6 +401,12 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
         // user removed it to sign out / re-consent. Either way: stop, never replay what we hold.
         const dm = wireDeadGet(persistId);
         throw markDead(dm ? `refresh refused by Ekam (${dm.reason || "invalid_grant"}) in another buzz-mcp process` : "stored refresh was removed", dm && dm.reason);
+      } else if (!d && !onDisk && envSeed && refresh === envSeed) {
+        // v0.2.38 (buzz_security #32 follow-up c): an env-seed-only process also honours a tombstone a sibling
+        // wrote after we started, by the same rule as startup (it blocks the seed it died with, or any seed if it
+        // recorded none) — so it never sends one more POST of a seed a sibling already saw refused.
+        const dm = wireDeadGet(persistId);
+        if (dm && (!dm.seed || dm.seed === tokFp(envSeed))) throw markDead(`refresh refused by Ekam (${dm.reason || "invalid_grant"}) in another buzz-mcp process`, dm.reason);
       }
       if (adoptDiskAccess(force, rejected)) return "adopted";
       const st = liveState();
@@ -384,6 +416,7 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
       // v0.2.37 (buzz_security must-fix 1): right before the POST, re-check that we STILL own the lock (our
       // nonce) and that <id>.tok still holds the refresh we are about to send. If a racing breaker removed our
       // lock, or a sibling rotated / a fresh login landed, do NOT POST — go round again (re-acquire, re-read).
+      if (lockOpts.beforePostCheck) lockOpts.beforePostCheck({ lockFile: wireLockFile(persistId) }); // tests only (follow-up d)
       const dNow = wireRefreshGet(persistId);
       if (!owns() || (onDisk ? dNow !== refresh : (dNow && dNow !== refresh))) return { lost: true };
       // Minimal refresh body per ekam step ④ — scope stays wire:sign and resource stays
@@ -411,7 +444,8 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
         try { const j = JSON.parse(text); code = typeof j.error === "string" ? j.error : null; detail = j.error_description || j.error || detail; } catch { /* keep raw */ }
         const label = `HTTP ${res.status}: ${detail}`;
         if (code && TERMINAL_OAUTH_ERRORS.has(code)) {
-          const attempt = ((st && st.igAttempts) || 0) + 1;
+          const attempt = igAttemptsSoFar(st) + 1;
+          igMem = { rt: tokFp(refresh), n: attempt };
           // v0.2.37 (buzz_security must-fix 2): "replay detected" / "family revoked" can never recover — final now.
           const finalNow = WIRE_FINAL_REFUSAL_RE.test(String(detail || ""));
           if (finalNow || attempt >= maxIgAttempts) {
