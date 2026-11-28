@@ -592,6 +592,36 @@ in the published `files[]` — the end-user install stays no-npm and runs only t
 
 ## Changelog
 
+### v0.2.38
+- Version bump to 0.2.38. Ships the @noble/* 2.4.0 overrides (#34 + `beekeeper/noble-overrides` e6b58941,
+  buzz_security GO) plus the items below.
+- **Deps: one @noble tree.** #34 pinned the top-level `@noble/ciphers|curves|hashes` at 2.4.0 but left
+  nostr-tools and @scure on nested 2.0.1/2.1.1 copies; npm `overrides` force all three to exactly 2.4.0, so
+  Schnorr signing and NIP-44 in the bundle run on 2.4.0 (dist rebuilt from that single tree).
+- **`buzz_canvas_write`: optimistic concurrency, parity with block/buzz-app#4365 / block/buzz#9945.** The write
+  carries `["expected-revision", <head you read>]` (`none` for a first canvas), so a relay with canvas
+  compare-and-swap rejects a stale write; a canvas 409 is reconciled (a retried write that did land is a
+  success, anything else a clear refusal). After an accepted write the canvas is read back: if a concurrent
+  write replaced yours you get an error naming the new head, never a silent success. A relay without canvas
+  CAS ignores the tag; there the read-back is what catches a lost race.
+- **`buzz_doctor`: roster verdicts (#1397 follow-up, #1685 contract).** The doctor now runs the same
+  member-first roster read as `buzz_channels`. Reads + auth OK with zero memberships → `ROSTER EMPTY
+  (reads+auth OK)`, never "healthy". A failed membership read (HTTP 5xx, a CLOSED/"error:" reply, an error
+  or unparseable body, a timeout) → `roster read failed`, never an empty roster. A 5xx on the authed probe
+  → `relay reads failing` instead of "grant OK". New `roster:` line in the output.
+- **Wire refresh: buzz_security's #32 follow-ups a–e.** (a) a `<id>.lock.break` is reclaimed only when its
+  holder is provably gone (same host, pid dead) or older than the lock's 60 s stale time, and a breaker
+  re-checks it still owns its `.break` before unlinking (no break-of-a-break after a stall); (b)
+  `invalid_grant` attempts are also counted in memory, so an unwritable `.state` can't loop forever with
+  attempts at 2–3; (c) an env-seed-only process honours a sibling's fresh tombstone under the lock; (d) new
+  tests prove the pre-POST `.tok`/ownership check and the `.break` `O_EXCL` on their own; (e) Ekam's
+  "refresh token is expired or revoked" is final at once.
+- Deps: nostr-tools 2.26.0 (dependabot #35; dev dependency, bundled code byte-identical, overrides keep one
+  @noble 2.4.0 tree). Lockfile-only bump of the MCP SDK's transitive `hono` 4.13.23 / `@hono/node-server`
+  2.1.11 (2 moderate advisories; `@hono/node-server`'s request listener is bundled for hosted mode). npm audit: 0.
+- Tests: `bridge.test.mjs` no longer dials the prod relay (cases 1, 3 and 4 now use `127.0.0.1:1`; case 3
+  used to publish a kind:0 to prod on every run). New `v038.test.mjs`; `refresh.test.mjs` case 9.
+
 ### v0.2.37
 - Version bump to 0.2.37. Ships #31 (refresh single-flight) plus the follow-ups below.
 - **buzz_security must-fixes on #31:**
