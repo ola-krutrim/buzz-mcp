@@ -234,8 +234,9 @@ console.log("\ncase B: canvas — read, write with head check, refusals, dry_run
   const writes = nonBoot(r).filter((e) => e.kind === 40100);
   ok(!res[6].isError && writes.length === 1, `one canvas write published → ${writes.length}`);
   const w = writes[0] || { tags: [] };
-  ok(w.content === "# Plan v2\nnew line" && JSON.stringify(w.tags) === JSON.stringify([["h", G]]) && w.created_at >= c1.created_at + 1 && w.pubkey === PK_ME, "write: content, one h tag, created_at > head, signed by me");
-  ok(has(res[6].text, /not compare-and-swap/), "write output warns it's a head check, not CAS");
+  // v0.2.38: the write also carries the expected-revision precondition (upstream #4365 / #9945) and is read back
+  ok(w.content === "# Plan v2\nnew line" && JSON.stringify(w.tags) === JSON.stringify([["h", G], ["expected-revision", c1.id]]) && w.created_at >= c1.created_at + 1 && w.pubkey === PK_ME, "write: content, one h tag + expected-revision = the head read, created_at > head, signed by me");
+  ok(has(res[6].text, /read back: your write is the current canvas/), "write output confirms the read-back (v0.2.38)");
   ok(res[7].isError && has(res[7].text, /changed since your read/) && has(res[7].text, /buzz_canvas_read/), "stale expected_head (head moved) → refused with re-read hint");
   ok(has(res[8].text, new RegExp(w.id || "x")), "re-read shows the new head");
   ok(res[9].isError || has(res[9].text, /not a member|no canvas|not found|isn't|can't/i), "non-member channel doesn't leak a canvas");
