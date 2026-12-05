@@ -21857,6 +21857,18 @@ function invalidGrantBackoffMs(attempt, rand = Math.random) {
   const raw = IG_BACKOFF_BASE_MS * 4 ** Math.max(0, attempt - 1);
   return Math.floor(raw * (0.75 + rand() * 0.5));
 }
+function isEkamScopeDisallowed(code, description) {
+  if (code === "invalid_scope") return true;
+  return code === "invalid_grant" && typeof description === "string" && EKAM_SCOPE_HINT_RE.test(description.slice(0, 2e3));
+}
+function ekamScopeError() {
+  const e = new Error(EKAM_SCOPE_REISSUE_MESSAGE);
+  e.code = "EKAM_SCOPE_DISALLOWED";
+  e.reason = EKAM_SCOPE_DISALLOWED;
+  e.signInRequired = true;
+  e.reissueRequired = true;
+  return e;
+}
 function signInError(detail) {
   const e = new Error(`wire:sign token mint -> ${detail} \u2014 sign-in expired; the stored refresh was cleared. ${WIRE_SIGNIN_HINT}`);
   e.code = "WIRE_SIGNIN_REQUIRED";
@@ -21886,7 +21898,7 @@ function makeWireTokenProvider(env, fetchFn, opts = {}) {
   let onDisk = !!disk0;
   let access = staticTok;
   let accessExp = access ? Infinity : 0;
-  let deadErr = !refresh && dead0 && !staticTok ? signInError(`refresh refused earlier (${dead0.reason || "invalid_grant"})`) : null;
+  let deadErr = !refresh && dead0 && !staticTok ? deadError(`refresh refused earlier (${dead0.reason || "invalid_grant"})`, dead0.reason) : null;
   const adopted0 = !!(!staticTok && refresh && adoptDiskAccess(false));
   function adoptDiskAccess(force, rejected) {
     const acc = wireAccessGet(persistId);
@@ -21910,12 +21922,24 @@ function makeWireTokenProvider(env, fetchFn, opts = {}) {
     return false;
   }
   function markDead(detail, reason) {
-    deadErr = signInError(detail);
+    deadErr = deadError(detail, reason);
+    const keepStatic = staticTok && reason !== EKAM_SCOPE_DISALLOWED;
     refresh = null;
-    access = staticTok;
-    accessExp = staticTok ? Infinity : 0;
+    access = keepStatic ? staticTok : null;
+    accessExp = keepStatic ? Infinity : 0;
     clearTimers();
     return deadErr;
+  }
+  function markScopeDisallowed(where) {
+    const refused = refresh;
+    if (refused && onDisk) wireRefreshClear(persistId, refused);
+    wireStateClear(persistId);
+    if (refused || onDisk) {
+      wireDeadSet(persistId, { at: new Date(nowMs()).toISOString(), reason: EKAM_SCOPE_DISALLOWED, seed: envSeed ? tokFp(envSeed) : null });
+      onDisk = true;
+    }
+    log(`wire: Ekam refused the ${where} (${EKAM_SCOPE_DISALLOWED}) \u2014 not retrying; ${EKAM_SCOPE_REISSUE_MESSAGE}`);
+    return markDead(EKAM_SCOPE_DISALLOWED, EKAM_SCOPE_DISALLOWED);
   }
   function cooldownError(st) {
     const secs = Math.max(1, Math.ceil((st.nextAt - nowMs()) / 1e3));
@@ -21992,13 +22016,15 @@ function makeWireTokenProvider(env, fetchFn, opts = {}) {
         throw err;
       }
       if (!res.ok) {
-        let detail = String(text || "").slice(0, 200), code = null;
+        let detail = String(text || "").slice(0, 200), code = null, desc = "";
         try {
           const j2 = JSON.parse(text);
           code = typeof j2.error === "string" ? j2.error : null;
+          desc = typeof j2.error_description === "string" ? j2.error_description : "";
           detail = j2.error_description || j2.error || detail;
         } catch {
         }
+        if (isEkamScopeDisallowed(code, desc)) throw markScopeDisallowed("refresh");
         const label = `HTTP ${res.status}: ${detail}`;
         if (code && TERMINAL_OAUTH_ERRORS.has(code)) {
           const attempt = igAttemptsSoFar(st) + 1;
@@ -22113,6 +22139,8 @@ function makeWireTokenProvider(env, fetchFn, opts = {}) {
     // signed out after a refused refresh (tombstone): the shim still starts so buzz_login can run,
     // but every sign fails fast with the sign-in prompt and Ekam is never called.
     needsSignIn: () => !!deadErr,
+    // ekam-scope-reissue: the access token was refused at use for a disallowed scope → same final state.
+    scopeDisallowed: () => markScopeDisallowed("access token"),
     get: getToken,
     stopKeepAlive() {
       clearTimers();
@@ -22864,6 +22892,12 @@ async function wireSign(base, token, template, fetchFn = fetch, { hosted = false
       detail = j.error_description || j.error || detail;
     } catch {
     }
+    if (j && typeof j === "object" && isEkamScopeDisallowed(typeof j.error === "string" ? j.error : null, typeof j.error_description === "string" ? j.error_description : "")) {
+      const err2 = ekamScopeError();
+      err2.status = res.status;
+      err2.ekamError = j.error;
+      throw err2;
+    }
     if (res.status === 400 && j && typeof j === "object" && j.error === "kind_not_allowed") {
       const err2 = new Error(kindNotAllowedMessage(template.kind, j));
       err2.code = "kind_not_allowed";
@@ -22927,8 +22961,14 @@ async function resolveSigner(opts = {}) {
         try {
           return await wireSign(base, token, template, fetchFn);
         } catch (e) {
+          if (e && e.code === "EKAM_SCOPE_DISALLOWED") throw tokens.scopeDisallowed();
           if (/HTTP 401/.test(e.message) && tokens.hasRefresh()) {
-            return await wireSign(base, await tokens.get(true), template, fetchFn);
+            try {
+              return await wireSign(base, await tokens.get(true), template, fetchFn);
+            } catch (e2) {
+              if (e2 && e2.code === "EKAM_SCOPE_DISALLOWED") throw tokens.scopeDisallowed();
+              throw e2;
+            }
           }
           throw e;
         }
@@ -22983,7 +23023,7 @@ function buzzAppSigninError(cause) {
   return e;
 }
 function hostedWireError(e, kind) {
-  if (!e || e.code === "kind_not_allowed" || e.code === "buzz_app_signin_required" || e.status == null) return e;
+  if (!e || e.code === "kind_not_allowed" || e.code === "buzz_app_signin_required" || e.code === "EKAM_SCOPE_DISALLOWED" || e.status == null) return e;
   const code = typeof e.ekamError === "string" && SAFE_CODE.test(e.ekamError) ? ` ${e.ekamError}` : "";
   const err = new Error(`wire-sign${kind != null ? ` kind ${kind}` : ""} -> HTTP ${e.status}${code} \u2014 Ekam could not sign; try again`);
   err.status = e.status;
@@ -23014,7 +23054,7 @@ function makeHostedWireSigner({ pubkey, getToken, base, fetch: fetchFn = fetch }
       try {
         ev = await wireSign(base, await getToken(false), template, fetchFn, { hosted: true });
       } catch (e) {
-        if (e.status !== 401) throw mapped(e);
+        if (e.status !== 401 || e.code === "EKAM_SCOPE_DISALLOWED") throw mapped(e);
         try {
           ev = await wireSign(base, await getToken(true), template, fetchFn, { hosted: true });
         } catch (e2) {
@@ -23033,7 +23073,7 @@ async function probeWirePubkey(base, token, fetchFn = fetch) {
   if (!pk) throw new Error("wire-sign probe returned no usable pubkey");
   return pk;
 }
-var DEFAULT_EKAM_CLIENT_ID, now, ekamBase2, wirePersistId, wireBleedVars, WIRE_REFRESH_DIR, wireStem, wireRefreshFile, wireAccessFile, wireLockFile, wireDeadFile, tokFp, readTrim, readJson, unlinkQuiet, wireAccessGet, wireAccessSet, wireDeadGet, wireDeadSet, pidAlive, wirePubkeyFile, wireNameFile, WIRE_INVALID_GRANT_ATTEMPTS_DEFAULT, WIRE_INVALID_GRANT_ATTEMPTS_MAX, WIRE_FINAL_REFUSAL_RE, TERMINAL_OAUTH_ERRORS, IG_BACKOFF_BASE_MS, TR_BACKOFF_BASE_MS, TR_MIN_REPEAT_MS, TR_BACKOFF_CAP_MS, RETRY_AFTER_CAP_MS, MINT_TIMEOUT_MS, STARTUP_KEEPALIVE_MIN_MS, STARTUP_KEEPALIVE_MAX_MS, wireStartupKeepAliveEnabled, wireStateFile, wireStateGet, wireStateSet, wireStateClear, WIRE_SIGNIN_HINT, WIRE_ALLOWLIST, EKAM_REFUSED_BY_DESIGN, NEVER_SIGN, neverSignError, HEX64, BLOSSOM_AUTH_KIND, BLOSSOM_MAX_TTL, BLOSSOM_CONTENT, MEDIA_MB, MEDIA_CAPS, DOCX, XLSX, PPTX, ODT, ODS, ODP, OCTET_STREAM, ATTACH_ALLOWED_FILE_TYPES, ATTACH_IMAGE_MIMES, ATTACH_VIDEO_MIMES, ATTACH_MAX_NAME_BYTES, TEXT_EXTS, SNIFFED_EXT, MP4_BRANDS, MARKUP_MARKERS, ZIP_MIME, OOXML_MAIN_PARTS, ODF_MIMES, ZIP_DOCUMENT_MIMES, ZIP_PART_MAX, ZIP_INFLATE_BUDGET, ZIP_MAX_ENTRIES, ZIP_MAX_NESTING, SIG, startsWith, ascii, XML_BAD_BOMS, xmlText, XML_NAMED, localName, EXTERNAL_REL_TYPES, CONTAINER_EXEC_EXTS, CONTAINER_MACRO_EXTS, NESTED_ZIP_EXTS, EXEC_MAGICS, HEAD_INPUT_MAX, LBASE, LEXT, DBASE, DEXT, CLORDER, FIXED, MARKUP_TAGS, MARKUP_SCHEMES, HTML_NAMED, INVISIBLE_FILLERS, WINDOWS_RESERVED, avoidReservedName, RELAY_MEDIA_EXTS, echo, BUZZ_APP_SIGNIN_MESSAGE, BUZZ_APP_SIGNIN_RE, BUZZ_APP_SIGNIN_CODES, SAFE_CODE;
+var DEFAULT_EKAM_CLIENT_ID, now, ekamBase2, wirePersistId, wireBleedVars, WIRE_REFRESH_DIR, wireStem, wireRefreshFile, wireAccessFile, wireLockFile, wireDeadFile, tokFp, readTrim, readJson, unlinkQuiet, wireAccessGet, wireAccessSet, wireDeadGet, wireDeadSet, pidAlive, wirePubkeyFile, wireNameFile, WIRE_INVALID_GRANT_ATTEMPTS_DEFAULT, WIRE_INVALID_GRANT_ATTEMPTS_MAX, WIRE_FINAL_REFUSAL_RE, TERMINAL_OAUTH_ERRORS, IG_BACKOFF_BASE_MS, TR_BACKOFF_BASE_MS, TR_MIN_REPEAT_MS, TR_BACKOFF_CAP_MS, RETRY_AFTER_CAP_MS, MINT_TIMEOUT_MS, STARTUP_KEEPALIVE_MIN_MS, STARTUP_KEEPALIVE_MAX_MS, wireStartupKeepAliveEnabled, wireStateFile, wireStateGet, wireStateSet, wireStateClear, WIRE_SIGNIN_HINT, EKAM_SCOPE_REISSUE_MESSAGE, EKAM_SCOPE_DISALLOWED, EKAM_SCOPE_HINT_RE, deadError, WIRE_ALLOWLIST, EKAM_REFUSED_BY_DESIGN, NEVER_SIGN, neverSignError, HEX64, BLOSSOM_AUTH_KIND, BLOSSOM_MAX_TTL, BLOSSOM_CONTENT, MEDIA_MB, MEDIA_CAPS, DOCX, XLSX, PPTX, ODT, ODS, ODP, OCTET_STREAM, ATTACH_ALLOWED_FILE_TYPES, ATTACH_IMAGE_MIMES, ATTACH_VIDEO_MIMES, ATTACH_MAX_NAME_BYTES, TEXT_EXTS, SNIFFED_EXT, MP4_BRANDS, MARKUP_MARKERS, ZIP_MIME, OOXML_MAIN_PARTS, ODF_MIMES, ZIP_DOCUMENT_MIMES, ZIP_PART_MAX, ZIP_INFLATE_BUDGET, ZIP_MAX_ENTRIES, ZIP_MAX_NESTING, SIG, startsWith, ascii, XML_BAD_BOMS, xmlText, XML_NAMED, localName, EXTERNAL_REL_TYPES, CONTAINER_EXEC_EXTS, CONTAINER_MACRO_EXTS, NESTED_ZIP_EXTS, EXEC_MAGICS, HEAD_INPUT_MAX, LBASE, LEXT, DBASE, DEXT, CLORDER, FIXED, MARKUP_TAGS, MARKUP_SCHEMES, HTML_NAMED, INVISIBLE_FILLERS, WINDOWS_RESERVED, avoidReservedName, RELAY_MEDIA_EXTS, echo, BUZZ_APP_SIGNIN_MESSAGE, BUZZ_APP_SIGNIN_RE, BUZZ_APP_SIGNIN_CODES, SAFE_CODE;
 var init_signer = __esm({
   async "signer.mjs"() {
     init_pure();
@@ -23135,6 +23175,10 @@ var init_signer = __esm({
     };
     wireStateClear = (id) => unlinkQuiet(wireStateFile(id));
     WIRE_SIGNIN_HINT = "Your Buzz sign-in expired or was revoked. Sign in again: run buzz_login (or `buzz-mcp-login`), then retry. The shim will not call Ekam again until you do.";
+    EKAM_SCOPE_REISSUE_MESSAGE = "Your Ekam agent token uses scopes that are no longer allowed. Reissue your token (re-run agent onboarding) to continue.";
+    EKAM_SCOPE_DISALLOWED = "ekam_scope_disallowed";
+    EKAM_SCOPE_HINT_RE = /no longer grants the frozen scope|blueprint does not grant:|no requested scope is within the blueprint|blueprint no longer grants wire-keys:/i;
+    deadError = (detail, reason) => reason === EKAM_SCOPE_DISALLOWED ? ekamScopeError() : signInError(detail);
     WIRE_ALLOWLIST = /* @__PURE__ */ new Set([9, 22242, 27235, 41010, 41011, 7, 24242, 9e3, 9001, 9005, 9007, 9002, 9021, 40003, 9022]);
     EKAM_REFUSED_BY_DESIGN = /* @__PURE__ */ new Map([[9008, "delete channel"], [5, "deletion / remove reaction"], [41012, "hide a DM"]]);
     NEVER_SIGN = /* @__PURE__ */ new Map([[46030, "workflow approval (grant)"], [46031, "workflow approval (deny)"]]);
