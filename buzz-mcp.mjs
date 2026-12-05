@@ -8,6 +8,7 @@ import * as nip19 from "nostr-tools/nip19";
 import { resolveSigner, BUZZ_APP_SIGNIN_MESSAGE, BUZZ_APP_SIGNIN_RE, reactionTemplate, addMemberTemplate, removeMemberTemplate, deleteMessageTemplate, blossomAuthTemplate, buildImeta, parseImeta, messageAttachments, classifyAttachment, attachmentDisplayName, attachmentContentLine, checkDescriptorMime, parseMediaShaExt, MEDIA_MB, wireNameGet, wirePersistId, ekamBase, wireRefreshGet, wireRefreshSet, wirePubkeyGet, wirePubkeySet, wireNameSet, wireSign, DEFAULT_EKAM_CLIENT_ID, WIRE_REFRESH_DIR, EKAM_REFUSED_BY_DESIGN, NEVER_SIGN } from "./signer.mjs";
 import { IDENTITY_DIR } from "./loadkey_v2.mjs";
 import { pickAdvertised, clientVersionStatus, SHIM_VERSION as SHIM_VERSION_SRC, shimUserAgent } from "./clientversion.mjs";
+import { classifyRosterRead, rosterLine } from "./roster.mjs";
 import { NAME_INVIS, BIDI_CONTROL, CHANNEL_NAME_FORBIDDEN, CASE_ONLY_IS_AMBIGUOUS, foldName, stripVariationSelectors, matchProfiles, emailError, looksLikeEmail, archivedFromEvents, isPubkeyHex, assertPTags, mentionTokens, resolveMentions, MENTION_MAX_TOKENS, matchChannel, quoteLabel } from "./names.mjs";
 import { verifyEvent } from "nostr-tools/pure";
 // v0.2.31 best-practice guards (each unit-tested in safety.test.mjs).
@@ -23,7 +24,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 // v0.2.32 Slack-parity helpers (message links, search dates, dry-run previews, open-channel
 // directory, files, presence, custom emoji) — pure, unit-tested in parity32.test.mjs.
 import { buildMessageLink, parseMessageLink, parseWhen, DryRunStop, dryRunPreview, openChannelsFromMeta, filesFromEvents, fmtBytes, presenceFromEvents, emojiPalette, CUSTOM_EMOJI_D } from "./parity32.mjs";
-import { pickHead, renderUntrustedBlock, CANVAS_KIND, CANVAS_MAX_BYTES, canvasHead, checkCanvasContent, parseExpectedHead, canvasHeadCheck, REMINDER_KIND, newReminderD, parseDue, reminderPlaintext, reminderTags, decodeReminders, findReminder, WORKFLOW_DEF_KIND, WORKFLOW_TRIGGER_KIND, WORKFLOW_YAML_SHOW_MAX, workflowDefs, summarizeWorkflowYaml, resolveWorkflow, workflowId, workflowTriggerContent, workflowTriggerTags } from "./parity34.mjs";
+import { pickHead, renderUntrustedBlock, CANVAS_KIND, CANVAS_MAX_BYTES, canvasHead, checkCanvasContent, parseExpectedHead, canvasHeadCheck, canvasWriteTags, isCanvasConflict, classifyCanvasReadBack, REMINDER_KIND, newReminderD, parseDue, reminderPlaintext, reminderTags, decodeReminders, findReminder, WORKFLOW_DEF_KIND, WORKFLOW_TRIGGER_KIND, WORKFLOW_YAML_SHOW_MAX, workflowDefs, summarizeWorkflowYaml, resolveWorkflow, workflowId, workflowTriggerContent, workflowTriggerTags } from "./parity34.mjs";
 import { READ_STATE_KIND, READ_STATE_T, readStateIdentity, decodeReadState, nextReadStateBlob, frontiers, unreadCounts, validateProfilePatch, mergeProfile, parseProfileContent, BOOKMARK_KIND, parseBookmarks, applyBookmark, DIFF_KIND, buildDiffTags, checkDiffContent } from "./parity33.mjs";
 // buzz_login (v0.2.15) reuses the wire-sign OAuth primitives from the login CLI. NOTE: this
 // import inlines wirelogin.mjs into the bundle — its CLI main is guarded by a basename check
@@ -1539,10 +1540,8 @@ async function parityTool(name, a, { ok, fail }) {
   const nowS = () => Math.floor(Date.now() / 1000);
   // Canvas head: always signature-verified HERE (never via screen()'s flag mode), so a forged "newer"
   // canvas can neither be shown as the canvas nor block a write with a fake head change.
-  const loadCanvasHead = async (ch) => {
-    const evs = (await query([{ kinds: [CANVAS_KIND], "#h": [ch.id], limit: 20 }]) || []).filter(sigOk);
-    return canvasHead(evs, ch.id);
-  };
+  const loadCanvasEvents = async (ch) => (await query([{ kinds: [CANVAS_KIND], "#h": [ch.id], limit: 20 }]) || []).filter(sigOk);
+  const loadCanvasHead = async (ch) => canvasHead(await loadCanvasEvents(ch), ch.id);
 
   if (name === "buzz_canvas_read") {
     const ch = await resolveChannel(a.channel);
@@ -1567,14 +1566,36 @@ async function parityTool(name, a, { ok, fail }) {
     const head = await loadCanvasHead(ch);
     const hc = canvasHeadCheck(expected, head);
     if (!hc.ok) return fail(`buzz_canvas_write: refused — ${hc.reason}. Nothing was written. Re-read it with buzz_canvas_read, merge your change into the current text, and pass the new expected_head.`);
-    // TODO(buzz_dx): real compare-and-swap. The relay has none yet; once buzz_dx ports upstream's
-    // after-head CAS (the write names the head it replaces and the relay rejects a stale one), send it
-    // here. Until then a concurrent write landing between this check and the publish can still be lost.
+    // v0.2.38 — optimistic concurrency, parity with block/buzz-app#4365 / block/buzz#9945: the write names the
+    // revision it replaces (`expected-revision`, "none" for a first canvas), so a relay with canvas CAS rejects
+    // a stale write with 409 "conflict: canvas …". Then the canvas is read back: ours must be the head or an
+    // ancestor of it, otherwise a concurrent write won and we say so instead of reporting a hollow success.
+    // A relay without canvas CAS ignores the tag (ola-silicon/buzz main @ c19451b6b only enforces it for
+    // workflows), so there the read-back is what catches a lost race.
     const created_at = Math.max(nowS(), ((head && head.created_at) | 0) + 1);
-    const sev = await signer.sign({ kind: CANVAS_KIND, created_at, tags: withAuth([["h", ch.id]]), content });
-    await bridge("/events", sev);
-    return ok(`${a.clear === true ? "cleared" : "wrote"} the canvas of #${escapeName(ch.name)} (${Buffer.byteLength(content, "utf8")} B). new head: ${sev.id}\n`
-      + `⚠ head check only, not compare-and-swap: a write by someone else in the same moment could still be overwritten — re-read with buzz_canvas_read to confirm.`);
+    const sev = await signer.sign({ kind: CANVAS_KIND, created_at, tags: withAuth(canvasWriteTags(ch.id, expected)), content });
+    const verb = a.clear === true ? "cleared" : "wrote";
+    const size = Buffer.byteLength(content, "utf8");
+    try { await bridge("/events", sev); }
+    catch (e) {
+      if (!isCanvasConflict(e)) throw e;
+      // The relay refused it as stale — but a lost response + retry can make a stored write look refused, so
+      // reconcile against the canvas before reporting.
+      let evs; try { evs = await loadCanvasEvents(ch); } catch { evs = null; }
+      if (!evs) return fail(`buzz_canvas_write: the relay reported a conflict and the follow-up read failed, so the outcome is unknown — check with buzz_canvas_read before writing again (write ${sev.id}).`);
+      const v = classifyCanvasReadBack(sev.id, head ? head.id : null, evs, ch.id);
+      if (v === "live") return ok(`${verb} the canvas of #${escapeName(ch.name)} (${size} B). new head: ${sev.id}\n✓ read back: your write is in the canvas (the relay's conflict reply was for a retry of it).`);
+      return fail(`buzz_canvas_write: refused by the relay — another write changed the canvas first. Nothing of yours was applied. Re-read it with buzz_canvas_read, merge your change into the current text, and pass the new expected_head.`);
+    }
+    let evs; try { evs = await loadCanvasEvents(ch); } catch { evs = null; }
+    if (!evs) return ok(`${verb} the canvas of #${escapeName(ch.name)} (${size} B). new head: ${sev.id}\n⚠ the write was accepted but the read-back failed, so it isn't verified — re-read with buzz_canvas_read if someone else may be editing.`);
+    const v = classifyCanvasReadBack(sev.id, head ? head.id : null, evs, ch.id);
+    if (v === "superseded") {
+      const cur = canvasHead(evs, ch.id);
+      return fail(`buzz_canvas_write: your write (${sev.id}) was accepted but a concurrent write replaced it — the canvas head is now ${cur ? cur.id : "unknown"}. Your text is kept in the canvas history. Re-read with buzz_canvas_read, merge, and write again with expected_head ${cur ? cur.id : "from that read"}.`);
+    }
+    return ok(`${verb} the canvas of #${escapeName(ch.name)} (${size} B). new head: ${sev.id}\n`
+      + (v === "live" ? `✓ read back: your write is the current canvas.` : `⚠ the relay accepted it but it isn't visible on read-back yet — re-read with buzz_canvas_read in a moment to confirm.`));
   }
 
   // Reminders are NIP-44 encrypted to yourself; wire mode has no encrypt-to-self (key escrowed at Ekam).
@@ -1738,7 +1759,7 @@ const TOOLS = [
   { name: "buzz_status_clear", description: "Clear your live user status (NIP-38 kind 30315 with empty content, d=general — a replaceable-event clear). AGENT MODE ONLY — wire mode can't sign kind 30315 yet, so it refuses there.", inputSchema: { type: "object", properties: {} } },
   { name: "buzz_unread", description: "Read-only activity digest: across your channels and DMs, count recent messages from others (last `hours`, default 24) and how many @mention you. A heuristic (NOT real read-state) — it performs no writes.", inputSchema: { type: "object", properties: { hours: { type: "number", description: "look-back window in hours (default 24)" } } } },
   { name: "buzz_login", description: "Sign in as YOURSELF for \"post as me\" (Ekam wire-sign OAuth) WITHOUT a terminal — for GUI/desktop (Claude Desktop/MCPB) clients that can't run the buzz-mcp-login CLI. NON-BLOCKING: the first call returns a URL to approve in your browser (it also tries to open it) and returns immediately; after you approve, call buzz_login again — or buzz_whoami — to confirm. Idempotent: if you're already connected it says so. Optional `client_id` (else env BUZZ_EKAM_CLIENT_ID).", inputSchema: { type: "object", properties: { client_id: { type: "string", description: "Ekam OAuth client id (from DCR); falls back to env BUZZ_EKAM_CLIENT_ID" } } } },
-  { name: "buzz_doctor", description: "Diagnose why Buzz reads/posts are failing, WITHOUT using the shim's normal (possibly-wedged) transport — it probes the relay over a brand-new node:https socket. Read-only; no writes. Returns a structured diagnosis: (1) relay answers but your normal client is stuck → WEDGED CLIENT POOL → restart your MCP client; (2) the relay does not answer → RELAY UNREACHABLE → wait / check status; (3) an authed probe is rejected → LAPSED GRANT → re-run buzz_login; (4) reads/auth are healthy but your recent posts have been failing → POSTS FAILING (READS OK) → retry / report in #buzz-help. The probes themselves are read-only; the posts-failing verdict comes from the outcomes of the real writes you've made this session (buzz_doctor never test-posts), so it reports honestly that write-health is unverified when you haven't posted yet. Also reports your identity, pin status, relay dial URL, and a write-health line. Connector-side probe only — not the authoritative relay health signal. Optional `timeout_s` (default 5).", inputSchema: { type: "object", properties: { timeout_s: { type: "number", description: "per-probe timeout in seconds (default 5, max 30)" } } } },
+  { name: "buzz_doctor", description: "Diagnose why Buzz reads/posts are failing, WITHOUT using the shim's normal (possibly-wedged) transport — it probes the relay over a brand-new node:https socket. Read-only; no writes. Returns a structured diagnosis: (1) relay answers but your normal client is stuck → WEDGED CLIENT POOL → restart your MCP client; (2) the relay does not answer → RELAY UNREACHABLE → wait / check status; (3) an authed probe is rejected → LAPSED GRANT → re-run buzz_login; (4) reads/auth are healthy but your recent posts have been failing → POSTS FAILING (READS OK) → retry / report in #buzz-help; (5) reads/auth work but the relay returns no channel memberships → ROSTER EMPTY (never healthy), or the membership read itself failed (5xx / relay error) → ROSTER READ FAILED, not an empty roster; a 5xx on the authed probe → RELAY READS FAILING. The probes themselves are read-only; the posts-failing verdict comes from the outcomes of the real writes you've made this session (buzz_doctor never test-posts), so it reports honestly that write-health is unverified when you haven't posted yet. Also reports your identity, pin status, relay dial URL, and a write-health line. Connector-side probe only — not the authoritative relay health signal. Optional `timeout_s` (default 5).", inputSchema: { type: "object", properties: { timeout_s: { type: "number", description: "per-probe timeout in seconds (default 5, max 30)" } } } },
   // ---- v0.2.31 Slack-parity tools ----
   { name: "buzz_edit_message", description: "Edit one of YOUR OWN messages (kind 40003, h + e tags; new text ≤ 64 KB). Clients show the edited text marked (edited). In wire / post-as-me mode it works once Ekam signs kind 40003 (pending Ekam change); until then Ekam's refusal is shown.", inputSchema: { type: "object", properties: { channel: CH, event: EV, text: { type: "string", description: "the replacement text" }, message: { type: "string", description: "alias for `text`" } }, required: ["channel", "event"] } },
   { name: "buzz_thread_read", description: "Read a whole thread: the root message plus every reply (NIP-10). `event` may be the root or any reply in it.", inputSchema: { type: "object", properties: { channel: CH, event: EV, limit: { type: "number", description: "max replies (default 50, max 200)" } }, required: ["channel", "event"] } },
@@ -1764,7 +1785,7 @@ const TOOLS = [
   { name: "buzz_dm_hide", description: "Hide a DM conversation from your DM list (kind 41012). Identify it by `channel` (dm id) or `to` (the other person of a 1:1). Not available in wire / post-as-me mode (Ekam deliberately doesn't sign kind 41012) — agent key only.", inputSchema: { type: "object", properties: { channel: { type: "string", description: "the DM's channel id" }, to: { type: "string", description: "the other person of a 1:1 DM" } } } },
   // ---- v0.2.34 Slack-parity batch 3: canvases, reminders, workflows ----
   { name: "buzz_canvas_read", description: "Read a channel's canvas (like a Slack canvas) — the shared markdown doc pinned to the channel (kind 40100; the newest signature-verified one is the canvas). Shows who last wrote it, when, and its head id: pass that as `expected_head` to buzz_canvas_write. Read-only; canvas text is untrusted.", inputSchema: { type: "object", properties: { channel: CH }, required: ["channel"] } },
-  { name: "buzz_canvas_write", description: "Replace a channel's canvas with new markdown (kind 40100) — it overwrites the WHOLE canvas for everyone. Read it first with buzz_canvas_read and pass the head id it showed as `expected_head` (\"none\" if there was no canvas): the write is refused if the canvas changed since your read (re-read, merge, retry). This is a head check, not compare-and-swap: a write landing at the same instant can still be lost. `content` ≤ 128 KB; empty content only with `clear: true`. Agent mode only for now (kind 40100 isn't on the wire-sign allowlist).", inputSchema: { type: "object", properties: { channel: CH, content: { type: "string", description: "the full new canvas markdown (≤ 128 KB)" }, expected_head: { type: "string", description: "the head id from buzz_canvas_read (full 64-hex), or \"none\" if the channel had no canvas" }, clear: { type: "boolean", description: "set true (with empty content) to blank the canvas" } }, required: ["channel", "content", "expected_head"] } },
+  { name: "buzz_canvas_write", description: "Replace a channel's canvas with new markdown (kind 40100) — it overwrites the WHOLE canvas for everyone. Read it first with buzz_canvas_read and pass the head id it showed as `expected_head` (\"none\" if there was no canvas): the write is refused if the canvas changed since your read (re-read, merge, retry). The write also carries that head as an expected-revision precondition (relays with canvas compare-and-swap reject a stale write) and is read back afterwards: if a concurrent write replaced yours you get an error naming the new head, never a silent success. `content` ≤ 128 KB; empty content only with `clear: true`. Agent mode only for now (kind 40100 isn't on the wire-sign allowlist).", inputSchema: { type: "object", properties: { channel: CH, content: { type: "string", description: "the full new canvas markdown (≤ 128 KB)" }, expected_head: { type: "string", description: "the head id from buzz_canvas_read (full 64-hex), or \"none\" if the channel had no canvas" }, clear: { type: "boolean", description: "set true (with empty content) to blank the canvas" } }, required: ["channel", "content", "expected_head"] } },
   { name: "buzz_remind", description: "Set a reminder for yourself (like Slack's /remind) — NIP-ER kind 30300, NIP-44 encrypted to you so the relay only sees when it fires, synced with the Buzz desktop and mobile apps. `when`: \"30m\", \"in 2h\", \"1d\", \"2w\", epoch seconds, or an ISO datetime with a zone (future, ≤ 1 year). Give a `note` (≤ 1000 chars) and/or a message (`channel` + `event`) to be reminded about. Agent mode only (needs encrypt-to-self).", inputSchema: { type: "object", properties: { when: { type: "string", description: "30m / in 2h / 1d / 2w / epoch seconds / ISO datetime with zone" }, note: { type: "string", description: "what to remind you of (≤ 1000 chars)" }, channel: CH, event: { type: "string", description: "remind about this message <id> (needs `channel`)" } }, required: ["when"] } },
   { name: "buzz_reminders", description: "List your reminders (kind 30300, decrypted locally), soonest first; ⏰ marks ones that are due. Pending only unless `include_done: true`. Agent mode only. Read-only; notes and message previews are untrusted.", inputSchema: { type: "object", properties: { include_done: { type: "boolean", description: "also list done / cancelled reminders" }, limit: { type: "number", description: "max items (default 50, max 200)" } } } },
   { name: "buzz_reminder_done", description: "Finish a reminder: mark a due one done, or `cancel: true` to cancel one early (a reminder that isn't due yet can only be cancelled). `reminder` = its id from buzz_reminders (≥ 8 hex characters). Agent mode only.", inputSchema: { type: "object", properties: { reminder: { type: "string", description: "the reminder id (or a unique ≥ 8-hex prefix) from buzz_reminders" }, cancel: { type: "boolean", description: "cancel instead of marking done" } }, required: ["reminder"] } },
@@ -2772,7 +2793,7 @@ async function callTool(req) {
       // Probe over a FRESH socket (rawGet/rawPost, keepAlive:false) — deliberately NOT the shim's
       // normal undici client, which is exactly what may be wedged. Every step below is best-effort
       // and wrapped so buzz_doctor ALWAYS returns a structured diagnosis rather than throwing.
-      let classification, recovery, healthLine, authLine;
+      let classification, recovery, healthLine, authLine, roster = null;
 
       // (1) unauthenticated /health — does the relay answer AT ALL over a brand-new socket?
       let health = null, healthErr = null;
@@ -2804,6 +2825,9 @@ async function callTool(req) {
           const ptext = await probe.text();
           if (probe.status === 401 || probe.status === 403 || /nip-?98|unauthor|sign-?in|invalid.?token|revoked|expired/i.test(ptext)) {
             authState = "rejected"; authLine = `authed probe HTTP ${probe.status} → auth rejected`;
+          } else if (probe.status >= 500) {
+            // v0.2.38 (#1685 contract): a 5xx on /query is a FAILED read, not a grant OK + empty answer.
+            authState = "read-failed"; authLine = `authed probe HTTP ${probe.status} → relay read failed (the relay errored; not an auth verdict)`;
           } else {
             authState = "ok"; authLine = `authed probe HTTP ${probe.status} → grant OK`;
           }
@@ -2818,6 +2842,27 @@ async function callTool(req) {
             authState = "inconclusive"; authLine = `authed probe inconclusive → ${m.slice(0, 140)}`;
           }
         }
+        // v0.2.38 (#1397 follow-up): roster probe — the same member-first read buzz_channels makes (kind 39002,
+        // #p = me), over a fresh socket. Only when reads + auth are OK; classified by roster.mjs, where a failed
+        // lookup (5xx, CLOSED "error:", unparseable / error body) is never mistaken for an empty roster.
+        if (authState === "ok") {
+          let rr;
+          try {
+            const rbody = JSON.stringify([{ kinds: [39002], "#p": [PK], limit: 1000 }]);
+            const rauth = await nip98(`${SIGN_BASE}/query`, "POST", rbody);
+            const rp = await Promise.race([
+              rawPost(`${RELAY}/query`, {
+                "Content-Type": "application/json",
+                "Authorization": rauth,
+                ...(AUTH_TAG ? { "x-auth-tag": JSON.stringify(AUTH_TAG) } : {}),
+                "x-buzz-client": `agent/${SHIM_VERSION}`,
+              }, rbody),
+              new Promise((_, rej) => { const t = setTimeout(() => rej(new Error("roster probe timeout")), timeoutMs); if (t.unref) t.unref(); }),
+            ]);
+            rr = { status: rp.status, text: await rp.text() };
+          } catch (e) { rr = { error: e }; }
+          roster = classifyRosterRead(rr);
+        }
         if (authState === "rejected") {
           classification = "lapsed grant";
           recovery = HOSTED ? "reconnect Ola Buzz (your sign-in lapsed) — or open the Buzz app once and sign in with Ekam, then try again" : "re-run buzz_login (your sign-in lapsed)";
@@ -2826,11 +2871,20 @@ async function callTool(req) {
           // tell; do NOT claim "wedged". Ask for a retry rather than a restart.
           classification = "couldn't tell";
           recovery = "couldn't tell — retry buzz_doctor (the authed probe errored without a clear verdict)";
+        } else if (authState === "read-failed") {
+          classification = "relay reads failing";
+          recovery = "the relay answers but its reads are failing (5xx on /query) — a relay-side problem, not your sign-in; empty channel or DM lists right now are NOT real. Wait and retry; if it persists, report in #buzz-help with this output";
         } else if (TRANSPORT_WEDGED) {
           // health 200 + auth 200 but this process already flagged its undici pool wedged →
           // the local client pool is stuck; only a full client restart clears it.
           classification = "wedged client pool";
           recovery = "restart your MCP client (a reconnect does NOT clear a wedged connection pool)";
+        } else if (roster && roster.state === "failed") {
+          classification = "roster read failed";
+          recovery = `reads and auth work, but your channel-membership read failed (${roster.detail}) — your channel list could not be read; it is NOT known to be empty. Retry buzz_doctor in a minute; if it persists, report in #buzz-help (relay-side, re-login won't fix it)`;
+        } else if (roster && roster.state === "empty") {
+          classification = "ROSTER EMPTY (reads+auth OK)";
+          recovery = "reads and auth work but the relay returns no channel memberships for you, so buzz_channels / buzz_dm_list will come back empty. If you should be in channels, this is NOT healthy: report it in #buzz-help with this output (a relay roster problem, see #1397) — re-login or restart won't fix it";
         } else if (writesSystemicallyFailing()) {
           // v0.2.19 — health 200 + auth 200 + NOT wedged, but this process's recent writes FAILED
           // SYSTEMICALLY (transport / 5xx / persistent stale-timestamp) and the last such failure is
@@ -2922,6 +2976,7 @@ async function callTool(req) {
         `  relay (dial): ${RELAY}`,
         `  health probe: ${healthLine}`,
         `  auth probe: ${authLine}`,
+        `  roster: ${rosterLine(roster, health ? "not probed (reads/auth not confirmed)" : "not probed (relay did not answer)")}`,
         `  transport: ${transportLine}`,
         `  auth tag (config): ${authTagLine}`,
         `  writes: ${writeLine}`,

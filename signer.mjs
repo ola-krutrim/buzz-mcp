@@ -119,7 +119,17 @@ const wireDeadSet = (id, info) => { try { atomicWrite0600(wireDeadFile(id), JSON
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === "EPERM"); } };
 // Break the lock at `lf` only if it is still the stale lock the caller saw (nonce `staleN`, or — for an
 // unreadable/empty lock — still unreadable and older than staleMs). Returns true iff this call removed it.
-export function breakStaleLock(lf, staleN, { staleMs = 60_000, breakStaleMs = 5_000, now = Date.now } = {}) {
+//
+// v0.2.38 (buzz_security #32 follow-up a, "break-of-a-break"): a .break is no longer reclaimed by a short age
+// alone. A breaker that stalls (SIGSTOP, laptop sleep, swap) between its nonce re-read and its unlink could
+// otherwise have its .break reclaimed after 5 s, a second breaker could break the same lock, a third process
+// could take the new lock and POST, and the stalled breaker would then unlink that live lock. Now a .break is
+// reclaimed only when its holder is provably gone (same host, pid dead) or it is older than the LOCK's staleMs
+// (60 s, above the 20 s POST timeout). And a breaker re-checks that its own .break is still its own right
+// before the unlink, so a breaker whose .break was reclaimed while it stalled removes nothing.
+// `breakStaleMs` is kept as an accepted option for callers but no longer shortens the reclaim.
+export function breakStaleLock(lf, staleN, { staleMs = 60_000, breakStaleMs = 5_000, now = Date.now, onReread = null } = {}) {
+  void breakStaleMs;
   const bf = `${lf}.break`;
   const mine = randomBytes(8).toString("hex");
   try {
@@ -127,9 +137,12 @@ export function breakStaleLock(lf, staleN, { staleMs = 60_000, breakStaleMs = 5_
     try { writeSync(fd, JSON.stringify({ pid: process.pid, host: hostname(), t: now(), n: mine })); } finally { closeSync(fd); }
   } catch (e) {
     if (!e || e.code !== "EEXIST") throw e;
-    // another breaker is mid-break; clear its .break only if that one is itself stale (crashed breaker)
+    // another breaker is mid-break; clear its .break only if that breaker is provably gone (same host, pid
+    // dead) or its .break is older than the lock's own staleMs — never by a short age alone (follow-up a)
     try {
-      if (now() - statSync(bf).mtimeMs > breakStaleMs) {
+      const ob = readJson(bf);
+      const gone = !!(ob && ob.host === hostname() && Number.isInteger(ob.pid) && ob.pid !== process.pid && !pidAlive(ob.pid));
+      if (gone || now() - statSync(bf).mtimeMs > staleMs) {
         const grave = `${bf}.stale-${randomBytes(6).toString("hex")}`;
         renameSync(bf, grave); unlinkQuiet(grave);
       }
@@ -143,6 +156,11 @@ export function breakStaleLock(lf, staleN, { staleMs = 60_000, breakStaleMs = 5_
       try { same = !cur && now() - statSync(lf).mtimeMs > staleMs; } catch { same = false; }
     } else same = !!(cur && cur.n === staleN);
     if (!same) return false;
+    if (onReread) onReread(); // tests only: simulate a stall / a racing breaker between the re-read and the unlink
+    // follow-up a: still holding OUR .break? If it was reclaimed while we stalled, someone else may already
+    // have broken this lock and a new holder may own <lock> now — remove nothing.
+    const b2 = readJson(bf);
+    if (!b2 || b2.n !== mine) return false;
     return unlinkQuiet(lf);
   } finally {
     const b = readJson(bf);
@@ -237,7 +255,10 @@ export function wireNameSet(id, name) {
 export const WIRE_INVALID_GRANT_ATTEMPTS_DEFAULT = 1; // v0.2.37 (buzz_security Decision 1): retries resend the same refresh
 export const WIRE_INVALID_GRANT_ATTEMPTS_MAX = 3;     // and can never succeed (Ekam reuse grace is off), so 1 by default, 3 at most
 // error_description that means the refresh family is already gone: final at once, whatever the attempt setting.
-export const WIRE_FINAL_REFUSAL_RE = /replay|family[\s_-]*(?:was\s+|is\s+|has\s+been\s+)?revoked/i;
+// v0.2.38 (buzz_security #32 follow-up e): Ekam's "refresh token is expired or revoked" is final too — resending
+// the same refresh can never succeed, and a false match only fails closed (tombstone + sign-in prompt). A plain
+// "expired" / "invalid" description still follows the attempt setting, as before.
+export const WIRE_FINAL_REFUSAL_RE = /replay|family[\s_-]*(?:was\s+|is\s+|has\s+been\s+)?revoked|expired\s+or\s+revoked/i;
 const TERMINAL_OAUTH_ERRORS = new Set(["invalid_grant", "invalid_client", "unauthorized_client"]);
 const IG_BACKOFF_BASE_MS = 2_000;       // invalid_grant retries: ~2s, ~8s, ~32s (×4), ±25% jitter
 const TR_BACKOFF_BASE_MS = 2_000;       // transient: 2s, then ≥30s, doubling, full-ish jitter
@@ -282,6 +303,27 @@ const wireStateGet = (id) => readJson(wireStateFile(id));
 const wireStateSet = (id, st) => { try { atomicWrite0600(wireStateFile(id), JSON.stringify(st)); return true; } catch { return false; } };
 const wireStateClear = (id) => unlinkQuiet(wireStateFile(id));
 export const WIRE_SIGNIN_HINT = "Your Buzz sign-in expired or was revoked. Sign in again: run buzz_login (or `buzz-mcp-login`), then retry. The shim will not call Ekam again until you do.";
+// ekam-scope-reissue (Ekam #535): Ekam stops honouring agent tokens whose frozen scope carries a self-granted
+// sign / resolve scope. The refresh grant answers 400 invalid_scope ("the blueprint no longer grants the frozen
+// scope"); resending the same refresh can never succeed, so it is final at once and costs no invalid_grant
+// attempt. invalid_grant maps here only when its error_description carries one of Ekam's scope-grant phrases
+// (#535 itself emits none on invalid_grant; the match is defensive). Ekam's descriptions can echo scope names
+// ("the blueprint does not grant: <scopes>"), so on this path the description is never logged or put in an
+// error: logs carry only the fixed code EKAM_SCOPE_DISALLOWED. Without these errors nothing changes.
+export const EKAM_SCOPE_REISSUE_MESSAGE = "Your Ekam agent token uses scopes that are no longer allowed. Reissue your token (re-run agent onboarding) to continue.";
+export const EKAM_SCOPE_DISALLOWED = "ekam_scope_disallowed";
+export const EKAM_SCOPE_HINT_RE = /no longer grants the frozen scope|blueprint does not grant:|no requested scope is within the blueprint|blueprint no longer grants wire-keys:/i;
+export function isEkamScopeDisallowed(code, description) {
+  if (code === "invalid_scope") return true;
+  return code === "invalid_grant" && typeof description === "string" && EKAM_SCOPE_HINT_RE.test(description.slice(0, 2000));
+}
+export function ekamScopeError() {
+  const e = new Error(EKAM_SCOPE_REISSUE_MESSAGE);
+  e.code = "EKAM_SCOPE_DISALLOWED"; e.reason = EKAM_SCOPE_DISALLOWED; e.signInRequired = true; e.reissueRequired = true;
+  return e;
+}
+// A tombstone written for a disallowed scope surfaces the reissue message, not the generic sign-in one.
+const deadError = (detail, reason) => (reason === EKAM_SCOPE_DISALLOWED ? ekamScopeError() : signInError(detail));
 function signInError(detail) {
   const e = new Error(`wire:sign token mint -> ${detail} — sign-in expired; the stored refresh was cleared. ${WIRE_SIGNIN_HINT}`);
   e.code = "WIRE_SIGNIN_REQUIRED"; e.signInRequired = true;
@@ -312,7 +354,7 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
   let onDisk = !!disk0;               // this refresh came from / was written to <id>.tok
   let access = staticTok;
   let accessExp = access ? Infinity : 0; // static token: valid until a 401 says otherwise
-  let deadErr = (!refresh && dead0 && !staticTok) ? signInError(`refresh refused earlier (${dead0.reason || "invalid_grant"})`) : null;
+  let deadErr = (!refresh && dead0 && !staticTok) ? deadError(`refresh refused earlier (${dead0.reason || "invalid_grant"})`, dead0.reason) : null;
   // a sibling process may already hold a fresh access token for this refresh → adopt, no mint at startup
   const adopted0 = !!(!staticTok && refresh && adoptDiskAccess(false));
 
@@ -334,10 +376,26 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
     return false;
   }
   function markDead(detail, reason) {
-    deadErr = signInError(detail);
-    refresh = null; access = staticTok; accessExp = staticTok ? Infinity : 0;
+    deadErr = deadError(detail, reason);
+    // a disallowed scope also rules out a static token: Ekam refuses it the same way
+    const keepStatic = staticTok && reason !== EKAM_SCOPE_DISALLOWED;
+    refresh = null; access = keepStatic ? staticTok : null; accessExp = keepStatic ? Infinity : 0;
     clearTimers();
     return deadErr;
+  }
+  // ekam-scope-reissue: Ekam refused a token (refresh or access) for a disallowed scope. Final: clear the stored
+  // refresh (only if still the refused one), tombstone the id with the fixed reason so sibling processes stop
+  // too, never call Ekam again until a fresh sign-in lands on disk. No invalid_grant attempt is consumed.
+  function markScopeDisallowed(where) {
+    const refused = refresh;
+    if (refused && onDisk) wireRefreshClear(persistId, refused);
+    wireStateClear(persistId);
+    if (refused || onDisk) {
+      wireDeadSet(persistId, { at: new Date(nowMs()).toISOString(), reason: EKAM_SCOPE_DISALLOWED, seed: envSeed ? tokFp(envSeed) : null });
+      onDisk = true; // a tombstone now governs this id
+    }
+    log(`wire: Ekam refused the ${where} (${EKAM_SCOPE_DISALLOWED}) — not retrying; ${EKAM_SCOPE_REISSUE_MESSAGE}`);
+    return markDead(EKAM_SCOPE_DISALLOWED, EKAM_SCOPE_DISALLOWED);
   }
   function cooldownError(st) {
     const secs = Math.max(1, Math.ceil((st.nextAt - nowMs()) / 1000));
@@ -348,6 +406,11 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
     return e;
   }
   const liveState = () => { const st = wireStateGet(persistId); return st && st.rt === tokFp(refresh) ? st : null; };
+  // v0.2.38 (buzz_security #32 follow-up b): invalid_grant attempts are also counted in memory, bound to the
+  // refresh fingerprint. If the <id>.state write fails, the persisted count stays at 0 and, with attempts set
+  // to 2–3, the loop used to re-POST the same refresh every ~2 s forever. Now the in-memory count still caps it.
+  let igMem = { rt: null, n: 0 };
+  const igAttemptsSoFar = (st) => Math.max((st && st.igAttempts) || 0, igMem.rt === tokFp(refresh) ? igMem.n : 0);
 
   // Single-flight + proactive keep-alive (v0.2.8). `inflightMint` dedupes in-process; the lock below
   // dedupes across processes. `renewTimer` refreshes at ~75% of the access token's life (unref'd).
@@ -375,6 +438,12 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
         // user removed it to sign out / re-consent. Either way: stop, never replay what we hold.
         const dm = wireDeadGet(persistId);
         throw markDead(dm ? `refresh refused by Ekam (${dm.reason || "invalid_grant"}) in another buzz-mcp process` : "stored refresh was removed", dm && dm.reason);
+      } else if (!d && !onDisk && envSeed && refresh === envSeed) {
+        // v0.2.38 (buzz_security #32 follow-up c): an env-seed-only process also honours a tombstone a sibling
+        // wrote after we started, by the same rule as startup (it blocks the seed it died with, or any seed if it
+        // recorded none) — so it never sends one more POST of a seed a sibling already saw refused.
+        const dm = wireDeadGet(persistId);
+        if (dm && (!dm.seed || dm.seed === tokFp(envSeed))) throw markDead(`refresh refused by Ekam (${dm.reason || "invalid_grant"}) in another buzz-mcp process`, dm.reason);
       }
       if (adoptDiskAccess(force, rejected)) return "adopted";
       const st = liveState();
@@ -384,6 +453,7 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
       // v0.2.37 (buzz_security must-fix 1): right before the POST, re-check that we STILL own the lock (our
       // nonce) and that <id>.tok still holds the refresh we are about to send. If a racing breaker removed our
       // lock, or a sibling rotated / a fresh login landed, do NOT POST — go round again (re-acquire, re-read).
+      if (lockOpts.beforePostCheck) lockOpts.beforePostCheck({ lockFile: wireLockFile(persistId) }); // tests only (follow-up d)
       const dNow = wireRefreshGet(persistId);
       if (!owns() || (onDisk ? dNow !== refresh : (dNow && dNow !== refresh))) return { lost: true };
       // Minimal refresh body per ekam step ④ — scope stays wire:sign and resource stays
@@ -407,11 +477,15 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
         throw err;
       }
       if (!res.ok) {
-        let detail = String(text || "").slice(0, 200), code = null;
-        try { const j = JSON.parse(text); code = typeof j.error === "string" ? j.error : null; detail = j.error_description || j.error || detail; } catch { /* keep raw */ }
+        let detail = String(text || "").slice(0, 200), code = null, desc = "";
+        try { const j = JSON.parse(text); code = typeof j.error === "string" ? j.error : null; desc = typeof j.error_description === "string" ? j.error_description : ""; detail = j.error_description || j.error || detail; } catch { /* keep raw */ }
+        // ekam-scope-reissue: checked BEFORE the invalid_grant attempt count, so it never spends retry budget,
+        // and nothing from Ekam's description reaches a log line or the error.
+        if (isEkamScopeDisallowed(code, desc)) throw markScopeDisallowed("refresh");
         const label = `HTTP ${res.status}: ${detail}`;
         if (code && TERMINAL_OAUTH_ERRORS.has(code)) {
-          const attempt = ((st && st.igAttempts) || 0) + 1;
+          const attempt = igAttemptsSoFar(st) + 1;
+          igMem = { rt: tokFp(refresh), n: attempt };
           // v0.2.37 (buzz_security must-fix 2): "replay detected" / "family revoked" can never recover — final now.
           const finalNow = WIRE_FINAL_REFUSAL_RE.test(String(detail || ""));
           if (finalNow || attempt >= maxIgAttempts) {
@@ -515,6 +589,8 @@ export function makeWireTokenProvider(env, fetchFn, opts = {}) {
     // signed out after a refused refresh (tombstone): the shim still starts so buzz_login can run,
     // but every sign fails fast with the sign-in prompt and Ekam is never called.
     needsSignIn: () => !!deadErr,
+    // ekam-scope-reissue: the access token was refused at use for a disallowed scope → same final state.
+    scopeDisallowed: () => markScopeDisallowed("access token"),
     get: getToken,
     stopKeepAlive() { clearTimers(); }, // renew + startup keep-alive timers; for clean shutdown/tests
     keepAlivePending: () => ({ startup: !!startupTimer, renew: !!renewTimer }), // introspection for tests
@@ -1410,6 +1486,11 @@ export async function wireSign(base, token, template, fetchFn = fetch, { hosted 
     // human token 403s/401s. The scoped-token mint is a loadkey_v2 Phase-2 concern.
     let detail = text.slice(0, 200), j = null;
     try { j = JSON.parse(text); detail = j.error_description || j.error || detail; } catch { /* keep raw */ }
+    // ekam-scope-reissue: a token refused for a disallowed scope at use. Fixed message, no Ekam text echoed.
+    if (j && typeof j === "object" && isEkamScopeDisallowed(typeof j.error === "string" ? j.error : null, typeof j.error_description === "string" ? j.error_description : "")) {
+      const err = ekamScopeError(); err.status = res.status; err.ekamError = j.error;
+      throw err;
+    }
     if (res.status === 400 && j && typeof j === "object" && j.error === "kind_not_allowed") {
       const err = new Error(kindNotAllowedMessage(template.kind, j));
       err.code = "kind_not_allowed"; err.kind = template.kind; err.allowedKinds = parseAllowedKinds(j);
@@ -1483,9 +1564,12 @@ export async function resolveSigner(opts = {}) {
         try {
           return await wireSign(base, token, template, fetchFn);
         } catch (e) {
+          // ekam-scope-reissue: final — no re-mint, and the provider stops calling Ekam.
+          if (e && e.code === "EKAM_SCOPE_DISALLOWED") throw tokens.scopeDisallowed();
           // token expired mid-life → one forced re-mint + retry (only if we can refresh).
           if (/HTTP 401/.test(e.message) && tokens.hasRefresh()) {
-            return await wireSign(base, await tokens.get(true), template, fetchFn);
+            try { return await wireSign(base, await tokens.get(true), template, fetchFn); }
+            catch (e2) { if (e2 && e2.code === "EKAM_SCOPE_DISALLOWED") throw tokens.scopeDisallowed(); throw e2; }
           }
           throw e;
         }
@@ -1560,7 +1644,7 @@ export function buzzAppSigninError(cause) {
 // well-formed error code. Typed kind_not_allowed and the not-provisioned message pass through.
 const SAFE_CODE = /^[A-Za-z0-9_.:-]{1,64}$/;
 export function hostedWireError(e, kind) {
-  if (!e || e.code === "kind_not_allowed" || e.code === "buzz_app_signin_required" || e.status == null) return e;
+  if (!e || e.code === "kind_not_allowed" || e.code === "buzz_app_signin_required" || e.code === "EKAM_SCOPE_DISALLOWED" || e.status == null) return e;
   const code = typeof e.ekamError === "string" && SAFE_CODE.test(e.ekamError) ? ` ${e.ekamError}` : "";
   const err = new Error(`wire-sign${kind != null ? ` kind ${kind}` : ""} -> HTTP ${e.status}${code} — Ekam could not sign; try again`);
   err.status = e.status; err.ekamError = code ? e.ekamError : null;
@@ -1590,7 +1674,7 @@ export function makeHostedWireSigner({ pubkey, getToken, base, fetch: fetchFn = 
       const mapped = (e) => (e && isBuzzAppSigninError({ status: e.status, error: e.ekamError === "forbidden" ? null : e.ekamError }) ? buzzAppSigninError(e) : hostedWireError(e, template.kind));
       try { ev = await wireSign(base, await getToken(false), template, fetchFn, { hosted: true }); }
       catch (e) {
-        if (e.status !== 401) throw mapped(e);
+        if (e.status !== 401 || e.code === "EKAM_SCOPE_DISALLOWED") throw mapped(e);
         try { ev = await wireSign(base, await getToken(true), template, fetchFn, { hosted: true }); } // one forced re-exchange
         catch (e2) { throw mapped(e2); }
       }

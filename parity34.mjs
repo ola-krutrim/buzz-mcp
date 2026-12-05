@@ -37,7 +37,8 @@ export function renderUntrustedBlock(text, { maxLines = 2000, maxChars = 200_000
 
 // ───────────────────────── Canvas (kind 40100) ─────────────────────────
 // One canvas per channel: a REGULAR event with one h tag; the newest one is the canvas (desktop
-// get_canvas: {kinds:[40100], "#h":[ch], limit:1}). The relay has NO compare-and-swap.
+// get_canvas: {kinds:[40100], "#h":[ch], limit:1}). v0.2.38: writes carry upstream's expected-revision
+// precondition; a relay without canvas CAS ignores it, so the shim also verifies by reading back.
 export const CANVAS_KIND = 40100;
 // The relay's general content cap is 256 KB; we stay at half of it so a canvas plus tags is never
 // near the edge (the relay is the authority — this is a client-side ceiling).
@@ -65,7 +66,50 @@ export function parseExpectedHead(v) {
   throw new Error("`expected_head` must be the full head id from buzz_canvas_read (64 hex), or \"none\" when the channel has no canvas yet — read the canvas first");
 }
 
-/** Read-before-write head check. → { ok: true } | { ok: false, reason }. NOT a CAS: see buzz-mcp.mjs TODO(buzz_dx). */
+// ── v0.2.38: canvas optimistic concurrency, parity with block/buzz-app#4365 (MCP canvas_set) and block/buzz
+// #9945 (CLI `canvas set --expected`). The write names the revision it replaces in an `expected-revision` tag
+// ("none" for a first canvas), so a relay with canvas CAS rejects a stale write (409 "conflict: canvas …").
+// After an accepted write the canvas is read back: our write must be the head, or an ancestor of it through
+// `expected-revision` links (a later writer built on ours). Anything else means a concurrent write won.
+/** Tags for a canvas write: one h tag + the expected-revision precondition. */
+export function canvasWriteTags(channelId, expectedId) {
+  return [["h", channelId], ["expected-revision", expectedId == null ? "none" : expectedId]];
+}
+/** A relay canvas CAS rejection as surfaced by bridge(): "/events -> HTTP 409: conflict: canvas …". */
+export function isCanvasConflict(err) {
+  const m = String((err && err.message) ?? err ?? "");
+  return /HTTP 409\b/.test(m) && /conflict: canvas|canvas changed/i.test(m);
+}
+/** True iff `ourId` is the canvas head, or reachable from it backwards through expected-revision links. */
+export function canvasWriteSurvived(ourId, events, channelId) {
+  const evs = (events || []).filter(isCanvasFor(channelId));
+  const byId = new Map(evs.map((e) => [e.id, e]));
+  let cur = pickHead(evs);
+  const seen = new Set();
+  while (cur && !seen.has(cur.id) && seen.size < 256) {
+    if (cur.id === ourId) return true;
+    seen.add(cur.id);
+    const prev = oneTag(cur, "expected-revision");
+    if (!prev || prev === "none") return false;
+    cur = byId.get(prev);
+  }
+  return false;
+}
+/**
+ * Post-write read-back verdict. → "live" (ours is the head or built upon), "superseded" (a concurrent write is
+ * the head; ours is in history or was refused), or "unverified" (our write isn't visible yet and nothing else
+ * replaced the head we read — read lag, not a conflict).
+ */
+export function classifyCanvasReadBack(ourId, priorHeadId, events, channelId) {
+  const evs = (events || []).filter(isCanvasFor(channelId));
+  if (canvasWriteSurvived(ourId, evs, channelId)) return "live";
+  const head = pickHead(evs);
+  const ours = evs.some((e) => e.id === ourId);
+  if (!ours && (head ? head.id : null) === (priorHeadId ?? null)) return "unverified";
+  return head ? "superseded" : "unverified";
+}
+
+/** Read-before-write head check. → { ok: true } | { ok: false, reason }. The relay-side half is the expected-revision tag (canvasWriteTags). */
 export function canvasHeadCheck(expectedId, head) {
   const cur = head ? head.id : null;
   if (expectedId === cur) return { ok: true };

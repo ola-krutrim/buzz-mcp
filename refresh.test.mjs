@@ -458,9 +458,22 @@ console.log("\ncase 8: stale-lock break race (.break serialization, nonce re-che
   writeFileSync(lf, JSON.stringify({ pid: 1, host: "h", t: 0, n: "X-stale" }), { mode: 0o600 });
   writeFileSync(lf + ".break", JSON.stringify({ pid: 1, host: "h", t: Date.now(), n: "other-breaker" }), { mode: 0o600 });
   ok(breakStaleLock(lf, "X-stale") === false && existsSync(lf) && JSON.parse(readFileSync(lf + ".break", "utf8")).n === "other-breaker", "a live .break (another breaker mid-break) → no break, its .break untouched");
-  // (d) a crashed breaker's .break is cleared once older than breakStaleMs; the next try breaks the lock
-  ok(breakStaleLock(lf, "X-stale", { breakStaleMs: 5_000, now: () => Date.now() + 10_000 }) === false && !existsSync(lf + ".break") && existsSync(lf), ".break older than breakStaleMs is cleared (that call still does not break)");
+  // (d) v0.2.38 (follow-up a): a .break is NOT reclaimed by a short age alone any more. A foreign-host .break
+  // 10 s old (past the old 5 s breakStaleMs) and a same-host .break held by a LIVE pid both stay put…
+  ok(breakStaleLock(lf, "X-stale", { breakStaleMs: 5_000, now: () => Date.now() + 10_000 }) === false && existsSync(lf + ".break") && existsSync(lf), "foreign-host .break 10 s old (> old 5 s breakStaleMs) → NOT reclaimed (break-of-a-break)");
+  writeFileSync(lf + ".break", JSON.stringify({ pid: process.ppid, host: hostname(), t: Date.now(), n: "live-breaker" }), { mode: 0o600 });
+  ok(breakStaleLock(lf, "X-stale", { now: () => Date.now() + 10_000 }) === false && JSON.parse(readFileSync(lf + ".break", "utf8")).n === "live-breaker" && existsSync(lf), "same-host .break whose pid is alive, 10 s old → NOT reclaimed");
+  // …one older than the lock's staleMs (60 s) is reclaimed; that call still does not break, the next one does
+  ok(breakStaleLock(lf, "X-stale", { now: () => Date.now() + 120_000 }) === false && !existsSync(lf + ".break") && existsSync(lf), ".break older than staleMs → reclaimed (that call still does not break)");
   ok(breakStaleLock(lf, "X-stale") === true && !existsSync(lf), "…and the next call breaks the stale lock");
+  // a same-host .break whose pid is DEAD is reclaimed at once (crashed breaker), whatever its age
+  {
+    const dead = spawn(process.execPath, ["-e", "0"]); const deadPid = dead.pid; await new Promise((r) => dead.on("close", r));
+    writeFileSync(lf, JSON.stringify({ pid: 1, host: "h", t: 0, n: "X-stale" }), { mode: 0o600 });
+    writeFileSync(lf + ".break", JSON.stringify({ pid: deadPid, host: hostname(), t: Date.now(), n: "crashed-breaker" }), { mode: 0o600 });
+    ok(breakStaleLock(lf, "X-stale") === false && !existsSync(lf + ".break") && existsSync(lf), "same-host .break with a dead pid → reclaimed immediately (that call still does not break)");
+    ok(breakStaleLock(lf, "X-stale") === true && !existsSync(lf), "…and the next call breaks the stale lock");
+  }
   // (e) unreadable lock: broken only if still unreadable AND old by mtime
   writeFileSync(lf, "", { mode: 0o600 });
   ok(breakStaleLock(lf, null) === false && existsSync(lf), "fresh empty lock (holder mid-write) is not broken");
@@ -517,6 +530,85 @@ console.log("\ncase 8: stale-lock break race (.break serialization, nonce re-che
   ok(outs.every((o) => o === "ok") && lines.length === 12, `all 6 processes got the lock once (${outs.filter((o) => o === "ok").length}/6, ${lines.length} log lines)`);
   ok(!overlap && !lost, "no two holders at once; every holder still owned its lock at the end of its critical section");
   ok(!existsSync(f("stress", ".lock")) && !existsSync(f("stress", ".lock.break")) && !readdirSync(WIRE_REFRESH_DIR).some((n) => /^stress.*stale/.test(n)), "no leftover lock, .break or grave files");
+}
+
+// ── 9. v0.2.38 (buzz_security #32 follow-ups a–d): deterministic proofs of each guard ──
+console.log("\ncase 9: follow-ups a–d — each guard proven by its own test");
+{
+  const { hostname } = await import("node:os");
+  const lf = f("g9", ".lock");
+  // (j) O_EXCL .break: a second breaker arriving while the first sits between its nonce re-read and its unlink
+  // must not break the lock too (fails if the .break O_EXCL is removed: B breaks, A then unlinks B's new lock).
+  writeFileSync(lf, JSON.stringify({ pid: 1, host: "h", t: 0, n: "X-stale" }), { mode: 0o600 });
+  let bResult = null, bTook = false;
+  const aResult = breakStaleLock(lf, "X-stale", { onReread: () => {
+    bResult = breakStaleLock(lf, "X-stale");
+    if (bResult) { writeFileSync(lf, JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), n: "B-new-holder" }), { mode: 0o600 }); bTook = true; }
+  } });
+  ok(bResult === false && !bTook, `(j) a second breaker mid-break is refused by the O_EXCL .break (B broke: ${bResult})`);
+  ok(aResult === true && !existsSync(lf) && !existsSync(lf + ".break"), "(j) only the first breaker removed the stale lock; .break released");
+  // (a) stalled breaker: while A stalls after its re-read, its .break is reclaimed, another breaker breaks the
+  // lock and a NEW holder takes it. A must then remove nothing (fails without the own-.break re-check).
+  writeFileSync(lf, JSON.stringify({ pid: 1, host: "h", t: 0, n: "X-stale" }), { mode: 0o600 });
+  const aStalled = breakStaleLock(lf, "X-stale", { onReread: () => {
+    unlinkSync(lf + ".break");                                            // A's .break reclaimed while it stalled
+    writeFileSync(lf + ".break", JSON.stringify({ pid: process.ppid, host: hostname(), t: Date.now(), n: "breaker-2" }), { mode: 0o600 });
+    unlinkSync(lf);                                                        // breaker-2 broke the stale lock…
+    unlinkSync(lf + ".break");
+    writeFileSync(lf, JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), n: "live-holder" }), { mode: 0o600 }); // …and a new holder took it
+  } });
+  ok(aStalled === false && existsSync(lf) && JSON.parse(readFileSync(lf, "utf8")).n === "live-holder", "(a) a breaker whose .break was reclaimed while it stalled does NOT unlink the new holder's live lock");
+  unlinkSync(lf);
+}
+{
+  // (k) pre-POST ownership / .tok check proven on its own: the sibling rotates .tok AFTER our under-lock re-read
+  // but BEFORE the POST (beforePostCheck seam), so the top-of-attempt adopt cannot catch it. Only the pre-POST
+  // check stops the old refresh from being sent (fails if that check is removed: rt-old would be POSTed).
+  wireRefreshSet("g9k", "rt-old");
+  const sent = []; let hits = 0;
+  const beforePostCheck = () => { if (hits++ === 0) wireRefreshSet("g9k", "rt-sib"); };
+  const p = makeWireTokenProvider(ENV("g9k"), async (_u, init) => { sent.push(JSON.parse(init.body).refresh_token); return json(200, { access_token: "acc-k", refresh_token: "rt-k2", expires_in: 900 }); }, { ...quiet, lock: { timeoutMs: 3000, beforePostCheck } });
+  const a = await p.get();
+  ok(a === "acc-k" && sent.join(",") === "rt-sib" && hits === 2, `(k) .tok rotated between the re-read and the POST → rt-old never sent (sent ${sent.join(",") || "nothing"}, checks=${hits})`);
+  p.stopKeepAlive();
+}
+{
+  // (b) the <id>.state write fails (a directory squats on the path) with attempts=2 → the in-memory count still
+  // caps it: exactly 2 POSTs, then sign-in. Without it the loop re-POSTs the same refresh forever (cut at 10 here).
+  wireRefreshSet("g9b", "rt-b");
+  mkdirSync(f("g9b", ".state"), { recursive: true });
+  let calls = 0;
+  const p = makeWireTokenProvider(ENV("g9b"), async () => { if (++calls > 10) throw new Error("runaway"); return IG(); }, { ...quiet, invalidGrantAttempts: 2, sleep: async () => {} });
+  let err = null; try { await p.get(); } catch (e) { err = e; }
+  ok(calls === 2 && err && err.code === "WIRE_SIGNIN_REQUIRED", `(b) .state unwritable, attempts=2 → exactly 2 /oauth/token calls then sign-in (got ${calls}, ${err && (err.code || err.message)})`);
+  p.stopKeepAlive();
+}
+{
+  // (c) env-seed-only process: a sibling with the same seed dies (tombstone) after we started → our next refresh
+  // reads the tombstone under the lock and stops, zero POSTs. A tombstone for a DIFFERENT seed does not block.
+  let calls = 0;
+  const fetchC = async () => { calls++; return json(200, { access_token: "acc-c", expires_in: 900 }); };
+  const p = makeWireTokenProvider(ENV("g9c", { BUZZ_WIRE_REFRESH: "rt-seed" }), fetchC, quiet);
+  writeFileSync(f("g9c", ".dead"), JSON.stringify({ at: new Date().toISOString(), reason: "invalid_grant", seed: fp("rt-seed") }), { mode: 0o600 });
+  let err = null; try { await p.get(); } catch (e) { err = e; }
+  ok(calls === 0 && err && err.code === "WIRE_SIGNIN_REQUIRED", `(c) env-seed process honours a sibling's fresh tombstone for its seed → 0 POSTs, sign-in (got ${calls})`);
+  p.stopKeepAlive();
+  unlinkSync(f("g9c", ".dead"));
+  const p2 = makeWireTokenProvider(ENV("g9c", { BUZZ_WIRE_REFRESH: "rt-seed-2" }), fetchC, quiet);
+  writeFileSync(f("g9c", ".dead"), JSON.stringify({ at: new Date().toISOString(), reason: "invalid_grant", seed: fp("rt-seed") }), { mode: 0o600 });
+  const a2 = await p2.get();
+  ok(a2 === "acc-c" && calls === 1, "(c) a tombstone for a different seed does not block a fresh paste");
+  p2.stopKeepAlive();
+}
+{
+  // (e) Ekam's "refresh token is expired or revoked" is final at once, even with attempts=3
+  ok(WIRE_FINAL_REFUSAL_RE.test("refresh token is expired or revoked") && !WIRE_FINAL_REFUSAL_RE.test("refresh token expired") && !WIRE_FINAL_REFUSAL_RE.test("refresh token is invalid"), "(e) matcher: 'expired or revoked' final; plain 'expired' / 'invalid' still not");
+  wireRefreshSet("g9e", "rt-e");
+  let calls = 0;
+  const p = makeWireTokenProvider(ENV("g9e"), async () => { calls++; return json(400, { error: "invalid_grant", error_description: "refresh token is expired or revoked" }); }, { ...quiet, invalidGrantAttempts: 3, sleep: async () => {} });
+  let err = null; try { await p.get(); } catch (e) { err = e; }
+  ok(calls === 1 && err && err.code === "WIRE_SIGNIN_REQUIRED" && wireDeadGet("g9e"), `(e) 'expired or revoked' with attempts=3 → 1 call, final (got ${calls})`);
+  p.stopKeepAlive();
 }
 
 console.log(`\n${failed ? "FAIL" : "ALL PASS"}: ${passed} passed, ${failed} failed`);

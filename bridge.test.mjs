@@ -21,7 +21,8 @@
 //   id nobody uses, so ~/.config/buzz-cli/wire-refresh/wire.tok is never touched.
 //
 // Network: case 1 gets its 400 from a local mock Ekam (no prod /oauth/token traffic);
-// case 2 is fully offline (unroutable host).
+// case 2 is fully offline (unroutable host). v0.2.38: no case dials the prod relay any more; every
+// relay URL in this file is a local mock or the 127.0.0.1:1 black hole.
 
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -170,8 +171,8 @@ console.log("case 1: wire mint auth-400 (junk refresh)");
     BUZZ_WIRE_REFRESH: "invalid-refresh-token-for-bridge-regression",
     BUZZ_EKAM_CLIENT_ID: process.env.BUZZ_EKAM_CLIENT_ID || "clt_37501bdddf3c4e43a0ff",
     BUZZ_USER_PUBKEY: "ab".repeat(32),
-    BUZZ_RELAY_HTTP: "https://ola.buzz.ola.in",
-    BUZZ_RELAY_URL: "wss://ola.buzz.ola.in",
+    BUZZ_RELAY_HTTP: "http://127.0.0.1:1", // offline: the mint 400 comes before any relay call
+    BUZZ_RELAY_URL: "ws://127.0.0.1:1",
     BUZZ_PRIVATE_KEY: "", BUZZ_NAME: "", BUZZ_AUTH_TAG: "",
   });
   if (text == null) {
@@ -223,7 +224,10 @@ console.log("\ncase 3: buzz_post with neither `text` nor `message` → fail loud
     const p = spawn("node", [SHIM], {
       env: { ...process.env, BUZZ_PRIVATE_KEY: "22".repeat(32), BUZZ_NAME: "bridge-test",
              BUZZ_AUTH_TAG: "", BUZZ_WIRE_SIGN: "",
-             BUZZ_RELAY_HTTP: "https://ola.buzz.ola.in", BUZZ_RELAY_URL: "wss://ola.buzz.ola.in" },
+             // v0.2.38 (buzz_security, #32 follow-up): agent mode publishes a kind:0 at startup, so a
+             // real relay URL here POSTed to prod on every CI run. Black-hole it; the body guard
+             // short-circuits before any relay call, so the assertion is unaffected.
+             BUZZ_RELAY_HTTP: "http://127.0.0.1:1", BUZZ_RELAY_URL: "ws://127.0.0.1:1" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let out = ""; p.stdout.on("data", (d) => (out += d));
@@ -251,7 +255,7 @@ console.log("\ncase 4: buzz_status_set/clear refused in wire mode (kind 30315 no
     BUZZ_WIRE_REFRESH: "invalid-refresh-token-for-status-regression",
     BUZZ_EKAM_CLIENT_ID: process.env.BUZZ_EKAM_CLIENT_ID || "clt_37501bdddf3c4e43a0ff",
     BUZZ_USER_PUBKEY: "ab".repeat(32),
-    BUZZ_RELAY_HTTP: "https://ola.buzz.ola.in", BUZZ_RELAY_URL: "wss://ola.buzz.ola.in",
+    BUZZ_RELAY_HTTP: "http://127.0.0.1:1", BUZZ_RELAY_URL: "ws://127.0.0.1:1", // refusal is pre-network
     BUZZ_PRIVATE_KEY: "", BUZZ_NAME: "", BUZZ_AUTH_TAG: "",
   };
   const setText = await probeTool(WIRE, "buzz_status_set", { text: "heads down" }, { waitMs: 9000 });
@@ -493,6 +497,9 @@ console.log("\ncase 12: buzz_doctor healthy relay (health 200 + auth 200, no wed
       // GET (health / self-report) → 200; POST /query (authed probe) → 200 with a benign body
       // (no 401/403 and no nip-98/unauthorized text → the probe reads as "grant OK").
       if (rq.method === "GET") { rs.writeHead(200, { "Content-Type": "application/json" }); rs.end(JSON.stringify({ name: "mock", version: "0", software_sha: "healthy" })); return; }
+      // v0.2.38: the doctor's roster probe ({kinds:[39002], #p:[me]}) must see a membership, or the verdict is
+      // ROSTER EMPTY (never healthy) — see v038.test.mjs cases 6-10 for the roster verdicts themselves.
+      if (/39002/.test(body)) { rs.writeHead(200, { "Content-Type": "application/json" }); rs.end(JSON.stringify([{ id: "m1", kind: 39002, created_at: 1, pubkey: "00".repeat(32), tags: [["d", "chanA"]], content: "" }])); return; }
       rs.writeHead(200, { "Content-Type": "application/json" }); rs.end("[]");
     });
   });
@@ -755,7 +762,7 @@ console.log("\ncase 17: B — slow undici attempt aborts on BUZZ_HTTP_TIMEOUT_S 
 // The handshake used to advertise a HARDCODED serverInfo.version "0.1.0" for every release. It must
 // now report the real SHIM_VERSION so a client/agent can read what's actually running. Fully static
 // (handshake is answered in-process; the black-hole relay is never dialed for initialize).
-console.log("\ncase 18: MCP initialize serverInfo.version reports the shim version (0.2.37), not 0.1.0");
+console.log("\ncase 18: MCP initialize serverInfo.version reports the shim version (0.2.38), not 0.1.0");
 {
   const AGENT = { BUZZ_PRIVATE_KEY: "55".repeat(32), BUZZ_NAME: "bridge-test", BUZZ_AUTH_TAG: "",
     BUZZ_WIRE_SIGN: "", BUZZ_EKAM_CLIENT_ID: "",
@@ -766,7 +773,7 @@ console.log("\ncase 18: MCP initialize serverInfo.version reports the shim versi
     const si = res.serverInfo || {};
     console.log("  serverInfo: " + JSON.stringify(si));
     ok(si.name === "buzz", "serverInfo.name is still 'buzz'");
-    ok(si.version === "0.2.37", `serverInfo.version === '0.2.37' (got '${si.version}')`);
+    ok(si.version === "0.2.38", `serverInfo.version === '0.2.38' (got '${si.version}')`);
     ok(si.version !== "0.1.0", "serverInfo.version is NOT the old hardcoded '0.1.0'");
     ok(res.protocolVersion === "2024-11-05", "protocolVersion is untouched ('2024-11-05')");
   }
@@ -784,7 +791,7 @@ console.log("\ncase 19: buzz_whoami output contains the shim version string");
   if (text == null) skipped("no reply for buzz_whoami version case");
   else {
     console.log("  client sees: " + text.replace(/\\n/g, " | ").slice(0, 200));
-    ok(/@ola\/buzz-mcp v0\.2\.37/.test(text), "buzz_whoami → reports 'shim: @ola/buzz-mcp v0.2.37'");
+    ok(/@ola\/buzz-mcp v0\.2\.38/.test(text), "buzz_whoami → reports 'shim: @ola/buzz-mcp v0.2.38'");
     ok(!/reading '|TypeError|is not a function|Cannot read/.test(text), "buzz_whoami → structured result, no crash");
   }
 }
@@ -801,7 +808,7 @@ console.log("\ncase 20: buzz_doctor output contains the shim version string");
   if (text == null) skipped("no reply for buzz_doctor version case");
   else {
     console.log("  client sees: " + text.replace(/\\n/g, " | ").slice(0, 200));
-    ok(/@ola\/buzz-mcp v0\.2\.37/.test(text), "buzz_doctor → reports 'shim: @ola/buzz-mcp v0.2.37'");
+    ok(/@ola\/buzz-mcp v0\.2\.38/.test(text), "buzz_doctor → reports 'shim: @ola/buzz-mcp v0.2.38'");
     ok(!/reading '|TypeError|is not a function|Cannot read/.test(text), "buzz_doctor → structured result, no crash");
   }
 }
